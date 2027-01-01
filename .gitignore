@@ -5,3 +5,7 @@
 *.tmp
 TEST-RESULT.txt
 IMPORT-RESULT.txt
+!browser-extension/manifest.json
+*.xlsx
+*.zip
+PREVIEW-TEST.png

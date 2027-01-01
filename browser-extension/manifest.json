@@ -1,0 +1,14 @@
+{
+  "manifest_version": 3,
+  "name": "RealtyPocket — импорт объекта",
+  "version": "2.0.0",
+  "description": "Скопировать метаданные открытого объявления в локальный каталог.",
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "clipboardWrite"
+  ],
+  "action": {
+    "default_popup": "popup.html"
+  }
+}
