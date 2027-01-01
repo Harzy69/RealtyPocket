@@ -1,14 +1,20 @@
 #![cfg_attr(all(not(debug_assertions), not(test)), windows_subsystem = "windows")]
+mod autobackup;
 mod importer;
 mod model;
 mod store;
 use model::*;
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use store::Store;
 use tauri::{Manager, State};
 struct AppState {
     store: Rp<Store>,
     test_report: Option<PathBuf>,
+    backup_error: Arc<Mutex<Option<String>>>,
 }
 impl AppState {
     fn store(&self) -> Rp<Store> {
@@ -38,6 +44,108 @@ fn save(s: State<'_, AppState>, entry: Entry) -> Rp<Entry> {
 fn delete(s: State<'_, AppState>, id: String) -> Rp<()> {
     s.store()?.delete(&id)
 }
+#[tauri::command]
+fn list_collections(s: State<'_, AppState>) -> Rp<Vec<Collection>> {
+    s.store()?.list_collections()
+}
+#[tauri::command]
+fn create_collection(s: State<'_, AppState>, name: String) -> Rp<Collection> {
+    s.store()?.create_collection(&name)
+}
+#[tauri::command]
+fn rename_collection(s: State<'_, AppState>, id: String, name: String) -> Rp<()> {
+    s.store()?.rename_collection(&id, &name)
+}
+#[tauri::command]
+fn delete_collection(s: State<'_, AppState>, id: String) -> Rp<()> {
+    s.store()?.delete_collection(&id)
+}
+#[tauri::command]
+fn add_to_collection(s: State<'_, AppState>, id: String, entry_ids: Vec<String>) -> Rp<usize> {
+    if entry_ids.is_empty() || entry_ids.len() > 100_000 {
+        return Err("Выберите от 1 до 100 000 объектов.".into());
+    }
+    s.store()?.add_to_collection(&id, &entry_ids)
+}
+#[tauri::command]
+fn remove_from_collection(s: State<'_, AppState>, id: String, entry_ids: Vec<String>) -> Rp<usize> {
+    if entry_ids.is_empty() || entry_ids.len() > 100_000 {
+        return Err("Выберите от 1 до 100 000 объектов.".into());
+    }
+    s.store()?.remove_from_collection(&id, &entry_ids)
+}
+#[tauri::command]
+fn price_history(s: State<'_, AppState>, id: String) -> Rp<Vec<PriceChange>> {
+    s.store()?.price_history(&id)
+}
+
+#[derive(serde::Serialize)]
+struct BackupStatus {
+    latest: Option<String>,
+    warning: Option<String>,
+}
+#[tauri::command]
+async fn backup_status(s: State<'_, AppState>) -> Rp<BackupStatus> {
+    let path = s.store()?.path();
+    let warning = s.backup_error.lock().map_err(err)?.clone();
+    work(move || {
+        Ok(BackupStatus {
+            latest: autobackup::latest(&path)?.map(|p| p.to_string_lossy().into_owned()),
+            warning,
+        })
+    })
+    .await
+}
+#[tauri::command]
+async fn backup_now(s: State<'_, AppState>) -> Rp<String> {
+    let path = s.store()?.path();
+    let backup_error = s.backup_error.clone();
+    work(move || {
+        let copy = autobackup::manual(&path)?;
+        if let Ok(mut state) = backup_error.lock() {
+            *state = None;
+        }
+        Ok(copy.to_string_lossy().into_owned())
+    })
+    .await
+}
+#[tauri::command]
+async fn backup_folder(s: State<'_, AppState>) -> Rp<()> {
+    let path = s.store()?.path();
+    work(move || open::that(autobackup::folder(&path)?).map_err(err)).await
+}
+#[tauri::command]
+async fn recover_copy(s: State<'_, AppState>) -> Rp<Option<String>> {
+    let db = s.store()?.path();
+    work(move || {
+        let Some(snapshot) = rfd::FileDialog::new()
+            .set_title("Выберите полную SQLite-копию (текущая база не изменится)")
+            .set_directory(autobackup::folder(&db)?)
+            .add_filter("SQLite", &["sqlite3"])
+            .pick_file()
+        else {
+            return Ok(None);
+        };
+        let recovery = autobackup::recover_copy(&db, &snapshot)?;
+        let exe = std::env::current_exe().map_err(err)?;
+        std::process::Command::new(exe)
+            .arg("--data-dir")
+            .arg(&recovery)
+            .spawn()
+            .map_err(|e| {
+                format!(
+                    "Копия сохранена в {}. Не удалось открыть отдельное окно: {e}",
+                    recovery.display()
+                )
+            })?;
+        Ok(Some(format!(
+            "Восстановленная копия открыта отдельно: {}",
+            recovery.display()
+        )))
+    })
+    .await
+}
+
 #[tauri::command]
 fn get_theme(s: State<'_, AppState>) -> Rp<String> {
     s.store()?.theme()
@@ -276,13 +384,34 @@ fn main() {
                 .or(default_dir)
                 .map(Ok)
                 .unwrap_or_else(|| app.path().app_local_data_dir().map_err(err));
-            let store = dir.and_then(Store::init);
+            let store = dir.and_then(|dir| {
+                autobackup::pre_migration(&dir)?;
+                Store::init(dir)
+            });
+            let backup_error = Arc::new(Mutex::new(None));
+            if let Ok(s) = &store {
+                let db = s.path();
+                let state = backup_error.clone();
+                std::thread::spawn(move || {
+                    loop {
+                        let result = autobackup::daily(&db);
+                        if let Ok(mut warning) = state.lock() {
+                            *warning = result.err();
+                        }
+                        std::thread::sleep(Duration::from_secs(30 * 60));
+                    }
+                });
+            }
             let test_report = if let (Some(p), Some(d)) = (report.clone(), data_dir.clone()) {
                 if report_within(&p, &d) { Some(p) } else { None }
             } else {
                 None
             };
-            app.manage(AppState { store, test_report });
+            app.manage(AppState {
+                store,
+                test_report,
+                backup_error,
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -291,6 +420,17 @@ fn main() {
             thumbnail,
             save,
             delete,
+            list_collections,
+            create_collection,
+            rename_collection,
+            delete_collection,
+            add_to_collection,
+            remove_from_collection,
+            price_history,
+            backup_status,
+            backup_now,
+            backup_folder,
+            recover_copy,
             get_theme,
             set_theme,
             import_url,

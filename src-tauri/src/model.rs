@@ -107,6 +107,7 @@ pub struct Filters {
     pub rooms: String,
     pub complex: String,
     pub address: String,
+    pub collection_id: String,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -122,6 +123,8 @@ pub struct Summary {
     pub updated: String,
     pub link: String,
     pub photo_count: u32,
+    pub price_num: Option<f64>,
+    pub area_num: Option<f64>,
 }
 #[derive(Debug, Serialize)]
 pub struct Catalog {
@@ -131,6 +134,22 @@ pub struct Catalog {
     pub review: usize,
     pub status_counts: std::collections::BTreeMap<String, usize>,
 }
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Collection {
+    pub id: String,
+    pub name: String,
+    pub count: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct PriceChange {
+    pub changed_at: String,
+    pub old_price: Option<f64>,
+    pub new_price: f64,
+    pub old_price_text: Option<String>,
+    pub new_price_text: String,
+}
+
 pub fn checked_url(s: &str) -> Rp<Url> {
     let u =
         Url::parse(s.trim()).map_err(|_| "Нужна корректная ссылка HTTP или HTTPS.".to_string())?;
@@ -152,9 +171,102 @@ pub fn key(s: &str) -> String {
         })
         .unwrap_or_default()
 }
-pub fn number(raw: &str, price: bool) -> Option<f64> {
+/// Parse a single known RUB amount; ranges, foreign currencies, unknown and
+/// estimated values cannot be treated as an exact price.
+fn rub_amount(raw: &str) -> Option<f64> {
     let raw = raw.trim().to_lowercase();
-    if raw.is_empty() || price && ["usd", "eur", "$", "€"].iter().any(|x| raw.contains(x)) {
+    let mut s = raw.as_str();
+    for suffix in ["рублей", "рубля", "руб.", "руб", "₽", "rub"] {
+        if let Some(n) = s.strip_suffix(suffix) {
+            s = n.trim_end();
+            break;
+        }
+    }
+    let mut multiplier = 1.0;
+    for (suffix, scale) in [
+        ("миллионов", 1_000_000.0),
+        ("миллиона", 1_000_000.0),
+        ("миллион", 1_000_000.0),
+        ("млн.", 1_000_000.0),
+        ("млн", 1_000_000.0),
+        ("тысяч", 1000.0),
+        ("тысячи", 1000.0),
+        ("тысяча", 1000.0),
+        ("тыс.", 1000.0),
+        ("тыс", 1000.0),
+    ] {
+        if let Some(n) = s.strip_suffix(suffix) {
+            s = n.trim_end();
+            multiplier = scale;
+            break;
+        }
+    }
+    let parsed = exact_decimal(s)?;
+    let value = (parsed * multiplier * 100.0).round() / 100.0;
+    if value.is_finite() && value > 0.0 && value <= 1e15 {
+        Some(value)
+    } else {
+        None
+    }
+}
+fn exact_decimal(s: &str) -> Option<f64> {
+    let parts: Vec<_> = s.split_whitespace().collect();
+    if parts.len() > 1 {
+        if parts[0].len() > 3 || !parts[0].chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        for (i, part) in parts.iter().enumerate().skip(1) {
+            let digits = part.split([',', '.']).next()?;
+            if digits.len() != 3
+                || !digits.chars().all(|c| c.is_ascii_digit())
+                || (i != parts.len() - 1 && part.len() != 3)
+            {
+                return None;
+            }
+        }
+    }
+    let compact = parts.concat().replace(',', ".");
+    if !compact.chars().all(|c| c.is_ascii_digit() || c == '.')
+        || compact.starts_with('.')
+        || compact.ends_with('.')
+    {
+        return None;
+    }
+    compact.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+/// Accept a single positive area in square metres, not ranges or dimensions.
+pub fn area_number(raw: &str) -> Option<f64> {
+    let raw = raw.trim().to_lowercase();
+    let mut s = raw.as_str();
+    for suffix in [
+        "кв. м.",
+        "кв. м",
+        "кв.м.",
+        "кв.м",
+        "кв м",
+        "м^2",
+        "м²",
+        "м2",
+        "m²",
+        "m2",
+        "sq m",
+        "sqm",
+    ] {
+        if let Some(value) = s.strip_suffix(suffix) {
+            s = value.trim_end();
+            break;
+        }
+    }
+    exact_decimal(s).filter(|v| *v > 0.0)
+}
+
+pub fn number(raw: &str, price: bool) -> Option<f64> {
+    if price {
+        return rub_amount(raw);
+    }
+    let raw = raw.trim().to_lowercase();
+    if raw.is_empty() {
         return None;
     }
     let mut buf = String::new();
@@ -173,12 +285,7 @@ pub fn number(raw: &str, price: bool) -> Option<f64> {
             break;
         }
     }
-    let mut v = buf.trim_end_matches('.').parse::<f64>().ok()?;
-    if price && raw.contains("млн") {
-        v *= 1_000_000.0
-    } else if price && raw.contains("тыс") {
-        v *= 1000.0
-    }
+    let v = buf.trim_end_matches('.').parse::<f64>().ok()?;
     if !v.is_finite() || v < 0.0 {
         return None;
     }
@@ -235,7 +342,29 @@ mod tests {
         assert_eq!(number("9 800 000 ₽", true), Some(9_800_000.0));
         assert_eq!(number("12,5 млн", true), Some(12_500_000.0));
         assert_eq!(number("37,8 м²", false), Some(37.8));
+        assert_eq!(area_number("37,8 м²"), Some(37.8));
+        assert_eq!(area_number("37,125 кв. м"), Some(37.125));
+        assert_eq!(area_number("30–40 м²"), None);
+        assert_eq!(area_number("0"), None);
         assert_eq!(number("100 USD", true), None);
+        assert_eq!(number("1,001 млн ₽", true), Some(1_001_000.0));
+        assert_eq!(number("1 001 000 руб.", true), Some(1_001_000.0));
+        assert_eq!(number("950 тыс. руб", true), Some(950_000.0));
+        for raw in [
+            "по запросу",
+            "0",
+            "от 10 млн",
+            "10–12 млн",
+            "120 000 тенге",
+            "1 000 €/мес",
+            "25 000 ₽/мес",
+            "-10 млн",
+            "1 23",
+            "100 USD",
+            "100 CHF",
+        ] {
+            assert_eq!(number(raw, true), None, "{raw}");
+        }
         assert_eq!(key("https://example.com/a/#x"), "https://example.com/a");
         assert!(key("file:///C:/test").is_empty())
     }

@@ -41,34 +41,214 @@ fn select_one(doc: &Html, selector: &str) -> String {
         .map(|el| clean(&el.text().collect::<Vec<_>>().join(" ")))
         .unwrap_or_default()
 }
+fn types(v: &Value) -> Vec<String> {
+    match v["@type"].as_array() {
+        Some(a) => a.iter().map(vstr).collect(),
+        None => vec![val(v, "@type")],
+    }
+}
+fn has_type(v: &Value, want: &[&str]) -> bool {
+    types(v).iter().any(|t| {
+        let short = t.rsplit(['/', '#', ':']).next().unwrap_or(t);
+        want.contains(&short)
+    })
+}
 fn property(v: &Value) -> bool {
-    let types = if let Some(a) = v["@type"].as_array() {
-        a.iter().map(vstr).collect::<Vec<_>>()
-    } else {
-        vec![val(v, "@type")]
-    };
-    types.iter().any(|t| {
-        [
+    has_type(
+        v,
+        &[
             "RealEstateListing",
             "Apartment",
             "House",
             "SingleFamilyResidence",
             "Accommodation",
             "Residence",
-            "Product",
-        ]
-        .contains(&t.rsplit('/').next().unwrap_or(t))
+            "ApartmentComplex",
+            "Room",
+        ],
+    ) || has_type(v, &["Product"]) && (!v["floorSize"].is_null() || !v["numberOfRooms"].is_null())
+}
+fn listing(v: &Value) -> bool {
+    has_type(v, &["RealEstateListing"])
+}
+fn explicit_page(v: &Value, base: &Url) -> bool {
+    let n = |s: &str| {
+        base.join(s).ok().map(|mut u| {
+            u.set_fragment(None);
+            u
+        })
+    };
+    let mut page = base.clone();
+    page.set_fragment(None);
+    ["url", "@id", "mainEntityOfPage"].iter().any(|k| {
+        let s = first(&[vstr(&v[k]), val(&v[k], "@id"), val(&v[k], "url")]);
+        !s.is_empty() && n(&s).as_ref() == Some(&page)
     })
 }
-fn find<'a>(v: &'a Value, p: fn(&Value) -> bool) -> Option<&'a Value> {
-    if p(v) {
-        return Some(v);
+fn graph_nodes<'a>(v: &'a Value, out: &mut Vec<&'a Value>) {
+    if let Some(a) = v.as_array() {
+        for x in a {
+            graph_nodes(x, out);
+        }
+    } else if v.is_object() {
+        out.push(v);
+        if let Some(g) = v.get("@graph") {
+            graph_nodes(g, out);
+        }
     }
-    match v {
-        Value::Object(m) => m.values().find_map(|x| find(x, p)),
-        Value::Array(a) => a.iter().find_map(|x| find(x, p)),
-        _ => None,
+}
+fn resolve<'a>(v: &'a Value, nodes: &[&'a Value]) -> &'a Value {
+    // A JSON-LD pointer often references a separate node in @graph.
+    let id = first(&[vstr(v), val(v, "@id")]);
+    if !id.is_empty() && (v.is_string() || v.as_object().is_some_and(|x| x.len() == 1)) {
+        if let Some(found) = nodes
+            .iter()
+            .copied()
+            .find(|x| val(x, "@id") == id && x.as_object().is_some_and(|x| x.len() > 1))
+        {
+            return found;
+        }
     }
+    v
+}
+fn entities<'a>(v: &'a Value, nodes: &[&'a Value]) -> Vec<&'a Value> {
+    let v = resolve(v, nodes);
+    if let Some(a) = v.as_array() {
+        a.iter().map(|x| resolve(x, nodes)).collect()
+    } else if v.is_object() {
+        vec![v]
+    } else {
+        vec![]
+    }
+}
+fn unique(values: impl IntoIterator<Item = String>) -> String {
+    let values = values
+        .into_iter()
+        .filter(|x| !x.is_empty())
+        .collect::<std::collections::BTreeSet<_>>();
+    if values.len() == 1 {
+        values.into_iter().next().unwrap()
+    } else {
+        String::new()
+    }
+}
+fn price_value(raw: &str, currency: &str) -> String {
+    let raw = clean(raw);
+    if raw.is_empty() || !raw.chars().any(|c| c.is_ascii_digit()) {
+        return String::new();
+    }
+    // A range, minimum, per-unit or recurring payment is not a listing's total price.
+    let lower = raw.to_lowercase();
+    if lower.starts_with("от ")
+        || lower.starts_with("до ")
+        || lower.starts_with("from ")
+        || lower.contains("–")
+        || lower.contains("—")
+        || lower.contains('-')
+        || lower.contains('/')
+        || lower.contains("м²")
+        || lower.contains("м2")
+        || lower.contains("мес")
+        || lower.contains("per ")
+        || lower.contains("month")
+    {
+        return String::new();
+    }
+    let currency = currency.trim().to_ascii_uppercase();
+    match currency.as_str() {
+        "" | "RUB" | "RUR" | "₽" => raw,
+        // Keep explicit foreign currency rather than relabeling it as roubles.
+        c if c.len() == 3 && c.chars().all(|x| x.is_ascii_uppercase()) => {
+            if lower.contains(&c.to_lowercase()) || lower.contains('$') || lower.contains('€') {
+                raw
+            } else {
+                format!("{raw} {c}")
+            }
+        }
+        _ => String::new(),
+    }
+}
+fn area_text(raw: &str) -> String {
+    let v = clean(raw);
+    let s = v.to_lowercase();
+    if !v.chars().any(|c| c.is_ascii_digit())
+        || [
+            "sqft",
+            "sq ft",
+            "sq. ft",
+            "ft²",
+            "ft2",
+            "square feet",
+            "фут",
+            "га",
+            "acre",
+            "–",
+            "—",
+            "-",
+        ]
+        .iter()
+        .any(|x| s.contains(x))
+        || s.starts_with("от ")
+        || s.starts_with("до ")
+    {
+        String::new()
+    } else {
+        v
+    }
+}
+fn rooms_value(raw: &str) -> String {
+    let v = clean(raw);
+    let s = v.to_lowercase();
+    if s == "студия" || s == "studio" {
+        return "Студия".into();
+    }
+    if !v.chars().any(|c| c.is_ascii_digit())
+        || ["спальн", "bedroom", "–", "—", "/", "-", "от ", "до "]
+            .iter()
+            .any(|x| s.contains(x))
+    {
+        return String::new();
+    }
+    v
+}
+fn area_value(v: &Value) -> String {
+    if !v.is_object() {
+        return area_text(&vstr(v));
+    }
+    let unit = first(&[val(v, "unitCode"), val(v, "unitText")]).to_lowercase();
+    if !unit.is_empty()
+        && ![
+            "mtk",
+            "m2",
+            "m²",
+            "m^2",
+            "sqm",
+            "sq m",
+            "square meter",
+            "square metre",
+            "square meters",
+            "square metres",
+            "м²",
+            "м2",
+            "кв. м",
+            "кв.м",
+            "кв м",
+        ]
+        .contains(&unit.as_str())
+    {
+        return String::new();
+    }
+    area_text(&val(v, "value"))
+}
+fn address_value(v: &Value) -> String {
+    if !v.is_object() {
+        return vstr(v);
+    }
+    [val(v, "addressLocality"), val(v, "streetAddress")]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 fn image_url(v: &Value) -> String {
     if v.is_string() {
@@ -83,11 +263,300 @@ fn image_url(v: &Value) -> String {
     }
     first(&[val(v, "contentUrl"), val(v, "url")])
 }
+fn prop_value(v: &Value, names: &[&str], area: bool) -> String {
+    let list = if let Some(a) = v["additionalProperty"].as_array() {
+        a.iter().collect::<Vec<_>>()
+    } else {
+        vec![&v["additionalProperty"]]
+    };
+    unique(list.into_iter().filter_map(|x| {
+        let n = val(x, "name").to_lowercase();
+        names.contains(&n.as_str()).then(|| {
+            if area {
+                if x["value"].is_object() {
+                    area_value(&x["value"])
+                } else {
+                    area_value(x)
+                }
+            } else {
+                val(x, "value")
+            }
+        })
+    }))
+}
+fn offer_price(v: &Value, nodes: &[&Value]) -> String {
+    let direct = price_value(&val(v, "price"), &val(v, "priceCurrency"));
+    if !direct.is_empty() {
+        return direct;
+    }
+    let values = entities(&v["offers"], nodes)
+        .into_iter()
+        .filter(|o| !has_type(o, &["AggregateOffer"]))
+        .map(|o| {
+            let currency = val(o, "priceCurrency");
+            let p = price_value(&val(o, "price"), &currency);
+            if !p.is_empty() {
+                return p;
+            }
+            unique(
+                entities(&o["priceSpecification"], nodes)
+                    .into_iter()
+                    .filter(|s| {
+                        !has_type(s, &["UnitPriceSpecification"])
+                            && s["unitCode"].is_null()
+                            && s["billingDuration"].is_null()
+                    })
+                    .map(|s| {
+                        price_value(
+                            &val(s, "price"),
+                            &first(&[val(s, "priceCurrency"), currency.clone()]),
+                        )
+                    }),
+            )
+        });
+    unique(values)
+}
+fn choose_property<'a>(nodes: &[&'a Value], base: &Url) -> Option<&'a Value> {
+    let direct: Vec<_> = nodes
+        .iter()
+        .copied()
+        .filter(|v| {
+            if !property(v) {
+                return false;
+            }
+            // An explicitly separate listing URL is not the page we were asked to import.
+            // Query differences are allowed here only for the same path (tracking parameters are common).
+            let u = val(v, "url");
+            u.is_empty()
+                || base.join(&u).ok().is_some_and(|url| {
+                    url.origin() == base.origin()
+                        && url.path().trim_end_matches('/') == base.path().trim_end_matches('/')
+                })
+        })
+        .collect();
+    // Prefer a page's declared main entity, even when other graph nodes advertise related properties.
+    let main: Vec<_> = nodes
+        .iter()
+        .copied()
+        .filter(|x| {
+            has_type(x, &["WebPage", "ItemPage"]) && (explicit_page(x, base) || x["url"].is_null())
+        })
+        .flat_map(|x| entities(&x["mainEntity"], nodes))
+        .filter(|x| property(x))
+        .collect();
+    let choose = |xs: Vec<&'a Value>| {
+        let mut distinct: Vec<&Value> = Vec::new();
+        for x in xs {
+            if !distinct.iter().any(|a| std::ptr::eq(*a, x) || *a == x) {
+                distinct.push(x);
+            }
+        }
+        match distinct.as_slice() {
+            [x] => Some(*x),
+            _ => None,
+        }
+    };
+    if let Some(v) = choose(main) {
+        return Some(v);
+    }
+    let matching: Vec<_> = direct
+        .iter()
+        .copied()
+        .filter(|v| explicit_page(v, base))
+        .collect();
+    let pool = if matching.is_empty() {
+        &direct
+    } else {
+        &matching
+    };
+    if let Some(v) = choose(pool.iter().copied().filter(|v| listing(v)).collect()) {
+        return Some(v);
+    }
+    choose(pool.to_vec())
+}
+fn fill_json(e: &mut Entry, img: &mut String, v: &Value, nodes: &[&Value]) {
+    let mut selected = vec![v];
+    if listing(v) {
+        // A listing wrapper may hold its actual apartment and price on separate entities.
+        let nested = ["mainEntity", "about", "itemOffered"]
+            .iter()
+            .flat_map(|k| entities(&v[k], nodes))
+            .chain(
+                entities(&v["offers"], nodes)
+                    .into_iter()
+                    .flat_map(|o| entities(&o["itemOffered"], nodes)),
+            )
+            .filter(|x| property(x) && !listing(x))
+            .collect::<Vec<_>>();
+        let mut distinct = nested;
+        distinct.dedup_by(|a, b| std::ptr::eq(*a, *b) || *a == *b);
+        if let [one] = distinct.as_slice() {
+            selected.push(*one);
+        }
+    }
+    let across =
+        |f: &dyn Fn(&Value) -> String| first(&selected.iter().map(|x| f(x)).collect::<Vec<_>>());
+    e.title = first(&[across(&|x| val(x, "name")), e.title.clone()]);
+    e.description = first(&[across(&|x| val(x, "description")), e.description.clone()]);
+    e.price = first(&[across(&|x| offer_price(x, nodes)), e.price.clone()]);
+    // A bedroom count is not necessarily the total room count.
+    e.rooms = first(&[
+        across(&|x| {
+            first(&[
+                rooms_value(&val(x, "numberOfRooms")),
+                rooms_value(&prop_value(
+                    x,
+                    &["количество комнат", "комнаты", "rooms", "room count"],
+                    false,
+                )),
+            ])
+        }),
+        e.rooms.clone(),
+    ]);
+    e.area = first(&[
+        across(&|x| {
+            first(&[
+                area_value(&x["floorSize"]),
+                prop_value(
+                    x,
+                    &["общая площадь", "total area", "floor area", "floor size"],
+                    true,
+                ),
+            ])
+        }),
+        e.area.clone(),
+    ]);
+    e.address = first(&[
+        across(&|x| address_value(resolve(&x["address"], nodes))),
+        e.address.clone(),
+    ]);
+    e.complex = first(&[
+        across(&|x| {
+            let container = resolve(&x["containedInPlace"], nodes);
+            first(&[
+                prop_value(
+                    x,
+                    &[
+                        "жилой комплекс",
+                        "жк",
+                        "residential complex",
+                        "apartment complex",
+                    ],
+                    false,
+                ),
+                if has_type(container, &["ApartmentComplex"]) {
+                    val(container, "name")
+                } else {
+                    String::new()
+                },
+            ])
+        }),
+        e.complex.clone(),
+    ]);
+    *img = first(&[across(&|x| image_url(&x["image"])), img.clone()]);
+}
+fn semantic(el: scraper::ElementRef<'_>, name: &str) -> String {
+    let selector = Selector::parse(&format!("[itemprop~=\"{name}\"]")).unwrap();
+    unique(el.select(&selector).map(|child| {
+        let attrs = child.value();
+        clean(
+            &attrs
+                .attr("content")
+                .or_else(|| attrs.attr("value"))
+                .map(str::to_owned)
+                .unwrap_or_else(|| child.text().collect::<Vec<_>>().join(" ")),
+        )
+    }))
+}
+fn fill_semantic(e: &mut Entry, doc: &Html) {
+    // Only read properties within one explicitly typed listing scope. Never scrape arbitrary prices
+    // anywhere in the page or text such as mortgage payment / related listings.
+    let selector = Selector::parse("[itemscope][itemtype]").unwrap();
+    let scopes: Vec<_> = doc
+        .select(&selector)
+        .filter(|el| {
+            el.value()
+                .attr("itemtype")
+                .unwrap_or("")
+                .split_whitespace()
+                .any(|t| {
+                    [
+                        "RealEstateListing",
+                        "Apartment",
+                        "House",
+                        "SingleFamilyResidence",
+                        "Accommodation",
+                        "Residence",
+                        "ApartmentComplex",
+                        "Room",
+                    ]
+                    .contains(&t.rsplit('/').next().unwrap_or(t))
+                })
+        })
+        .collect();
+    let main: Vec<_> = scopes
+        .iter()
+        .copied()
+        .filter(|el| {
+            el.value()
+                .attr("itemprop")
+                .unwrap_or("")
+                .split_whitespace()
+                .any(|x| x == "mainEntity")
+        })
+        .collect();
+    let chosen = match (main.as_slice(), scopes.as_slice()) {
+        ([one], _) | (_, [one]) => Some(*one),
+        _ => None,
+    };
+    if let Some(scope) = chosen {
+        e.title = first(&[e.title.clone(), semantic(scope, "name")]);
+        e.description = first(&[e.description.clone(), semantic(scope, "description")]);
+        e.price = first(&[
+            e.price.clone(),
+            price_value(&semantic(scope, "price"), &semantic(scope, "priceCurrency")),
+        ]);
+        let floor = Selector::parse("[itemprop~='floorSize']").unwrap();
+        let area = unique(scope.select(&floor).map(|el| {
+            let unit = first(&[semantic(el, "unitCode"), semantic(el, "unitText")]);
+            let value = first(&[
+                semantic(el, "value"),
+                clean(el.value().attr("content").unwrap_or("")),
+            ]);
+            if value.is_empty() {
+                if unit.is_empty() {
+                    area_text(&el.text().collect::<Vec<_>>().join(" "))
+                } else {
+                    String::new()
+                }
+            } else {
+                area_value(&serde_json::json!({"value":value,"unitText":unit}))
+            }
+        }));
+        e.area = first(&[e.area.clone(), area]);
+        e.rooms = first(&[
+            e.rooms.clone(),
+            rooms_value(&semantic(scope, "numberOfRooms")),
+        ]);
+        e.address = first(&[
+            e.address.clone(),
+            [
+                semantic(scope, "addressLocality"),
+                semantic(scope, "streetAddress"),
+            ]
+            .into_iter()
+            .filter(|x| !x.is_empty())
+            .collect::<Vec<_>>()
+            .join(", "),
+        ]);
+    }
+}
 pub fn parse(html: &str, url: &str) -> Rp<(Entry, String)> {
     let base = checked_url(url)?;
     let doc = Html::parse_document(html);
-    let mut meta = BTreeMap::new();
-    for node in doc.select(&Selector::parse("meta").unwrap()) {
+    let mut meta = BTreeMap::<String, Vec<String>>::new();
+    // Social metadata is page-level. Ignore product meta from arbitrary related items in body.
+    for node in doc.select(&Selector::parse("head meta").unwrap()) {
         let attrs = node.value();
         let key = attrs
             .attr("property")
@@ -97,51 +566,56 @@ pub fn parse(html: &str, url: &str) -> Rp<(Entry, String)> {
             .to_lowercase();
         let value = clean(attrs.attr("content").unwrap_or(""));
         if !key.is_empty() && !value.is_empty() {
-            meta.entry(key).or_insert(value);
+            meta.entry(key).or_default().push(value);
         }
     }
-    let m = |k: &str| meta.get(k).cloned().unwrap_or_default();
+    let m = |k: &str| unique(meta.get(k).into_iter().flatten().cloned());
     let mut e = Entry {
         link: url.into(),
         title: first(&[
             m("og:title"),
             m("twitter:title"),
-            select_one(&doc, "title"),
             select_one(&doc, "h1"),
+            select_one(&doc, "title"),
         ]),
         description: first(&[m("og:description"), m("description")]),
-        price: first(&[m("product:price:amount"), m("og:price:amount"), m("price")]),
+        price: price_value(
+            &first(&[m("product:price:amount"), m("og:price:amount"), m("price")]),
+            &first(&[
+                m("product:price:currency"),
+                m("og:price:currency"),
+                m("pricecurrency"),
+            ]),
+        ),
         status: "Новый".into(),
         ..Entry::default()
     };
-    let mut img = first(&[m("og:image"), m("twitter:image")]);
-    for script in doc.select(&Selector::parse("script[type='application/ld+json']").unwrap()) {
-        let input = script.text().collect::<Vec<_>>().join("");
-        if let Ok(tree) = serde_json::from_str::<Value>(&input) {
-            if let Some(node) = find(&tree, property) {
-                e.title = first(&[val(node, "name"), e.title]);
-                e.description = first(&[val(node, "description"), e.description]);
-                e.price = first(&[val(node, "price"), e.price]);
-                if let Some(offer) = find(&node["offers"], |x| !val(x, "price").is_empty()) {
-                    e.price = first(&[val(offer, "price"), e.price]);
-                }
-                e.rooms = first(&[val(node, "numberOfRooms"), val(node, "numberOfBedrooms")]);
-                e.area = first(&[val(&node["floorSize"], "value"), vstr(&node["floorSize"])]);
-                let a = &node["address"];
-                e.address = if a.is_object() {
-                    [val(a, "addressLocality"), val(a, "streetAddress")]
-                        .into_iter()
-                        .filter(|x| !x.is_empty())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                } else {
-                    vstr(a)
-                };
-                img = first(&[image_url(&node["image"]), img]);
-                break;
-            }
-        }
+    let first_meta = |k: &str| {
+        meta.get(k)
+            .and_then(|v| v.first())
+            .cloned()
+            .unwrap_or_default()
+    };
+    let mut img = first(&[
+        first_meta("og:image:secure_url"),
+        first_meta("og:image"),
+        first_meta("twitter:image"),
+    ]);
+    let trees: Vec<Value> = doc
+        .select(&Selector::parse("script[type='application/ld+json']").unwrap())
+        .filter_map(|script| {
+            let input = script.text().collect::<Vec<_>>().join("");
+            serde_json::from_str::<Value>(input.trim_start_matches('\u{feff}').trim()).ok()
+        })
+        .collect();
+    let mut nodes = Vec::new();
+    for tree in &trees {
+        graph_nodes(tree, &mut nodes);
     }
+    if let Some(node) = choose_property(&nodes, &base) {
+        fill_json(&mut e, &mut img, node, &nodes);
+    }
+    fill_semantic(&mut e, &doc);
     let img = if img.is_empty() {
         String::new()
     } else {
@@ -153,6 +627,7 @@ pub fn parse(html: &str, url: &str) -> Rp<(Entry, String)> {
     };
     Ok((e, img))
 }
+
 pub fn capture(text: &str) -> Rp<Entry> {
     if text.len() > 800_000 {
         return Err("Скопированные данные слишком велики.".into());
@@ -167,11 +642,24 @@ pub fn capture(text: &str) -> Rp<Entry> {
     let html = p["metadata"].as_str().unwrap_or("");
     let (mut e, _) = parse(html, &url)?;
     e.title = first(&[e.title, val(&p, "heading"), val(&p, "title")]);
-    e.price = first(&[val(&p, "price"), e.price]);
+    let visible_currency = val(&p, "priceCurrency");
+    let visible_price = val(&p, "price");
+    // A bare DOM price must not erase a foreign currency already indicated by metadata.
+    let metadata_foreign = e.price.split_whitespace().last().is_some_and(|word| {
+        word.len() == 3
+            && word.chars().all(|c| c.is_ascii_uppercase())
+            && !["RUB", "RUR"].contains(&word)
+    }) || e.price.contains(['$', '€', '£']);
+    if !metadata_foreign
+        || !visible_currency.is_empty()
+        || visible_price.contains(['₽', '$', '€', '£'])
+    {
+        e.price = first(&[price_value(&visible_price, &visible_currency), e.price]);
+    }
     e.address = first(&[val(&p, "address"), e.address]);
-    e.area = first(&[val(&p, "area"), e.area]);
-    e.rooms = first(&[val(&p, "rooms"), e.rooms]);
-    e.complex = val(&p, "complex");
+    e.area = first(&[area_text(&val(&p, "area")), e.area]);
+    e.rooms = first(&[rooms_value(&val(&p, "rooms")), e.rooms]);
+    e.complex = first(&[val(&p, "complex"), e.complex]);
     Ok(e)
 }
 fn public(ip: IpAddr) -> bool {
@@ -227,7 +715,7 @@ fn download(url: &str, max: u64) -> Rp<(Vec<u8>, String, String)> {
         public_url(&current)?;
         let mut response = agent
             .get(current.as_str())
-            .header("User-Agent", "RealtyPocket/4.0")
+            .header("User-Agent", "RealtyPocket/5.0")
             .call()
             .map_err(|e| format!("Страница недоступна: {e}"))?;
         let status = response.status().as_u16();
@@ -373,6 +861,112 @@ mod tests {
         assert!(checked_url("file:///C:/test").is_err());
         assert!(!public("127.0.0.1".parse().unwrap()));
     }
+    #[test]
+    fn resolves_listing_graph_without_mixing_recommendations() {
+        let html = r##"<html><head><meta property="og:title" content="Продажа"><script type="application/ld+json">
+          {"@graph":[
+            {"@type":"Apartment","name":"Реклама","url":"https://example.invalid/related","offers":{"@type":"Offer","price":"3000000"}},
+            {"@type":"ItemPage","url":"https://example.invalid/chosen","mainEntity":{"@id":"#listing"}},
+            {"@type":"RealEstateListing","@id":"#listing","name":"2-комнатная квартира","about":{"@id":"#flat"},"offers":{"@id":"#offer"}},
+            {"@type":"Apartment","@id":"#flat","floorSize":{"@type":"QuantitativeValue","value":"54.2","unitCode":"MTK"},"numberOfRooms":2,"address":{"@id":"#address"},"additionalProperty":[{"name":"Жилой комплекс","value":"Лунный сад"}],"image":[{"contentUrl":"/apartment.jpg"}]},
+            {"@type":"Offer","@id":"#offer","price":"12950000","priceCurrency":"RUB"},
+            {"@type":"PostalAddress","@id":"#address","addressLocality":"Москва","streetAddress":"Тестовая ул., 1"}
+          ]}
+        </script></head></html>"##;
+        let (e, image) = parse(html, "https://example.invalid/chosen").unwrap();
+        assert_eq!(e.title, "2-комнатная квартира");
+        assert_eq!(e.price, "12950000");
+        assert_eq!(e.area, "54.2");
+        assert_eq!(e.rooms, "2");
+        assert_eq!(e.address, "Москва, Тестовая ул., 1");
+        assert_eq!(e.complex, "Лунный сад");
+        assert_eq!(image, "https://example.invalid/apartment.jpg");
+        let p = serde_json::json!({"url":"https://example.invalid/chosen","metadata":html});
+        assert_eq!(
+            capture(&format!("RealtyPocket/2\n{p}")).unwrap().complex,
+            "Лунный сад"
+        );
+    }
+    #[test]
+    fn rejects_ambiguous_offers_and_unrelated_properties() {
+        let list = r#"<h1>Каталог</h1><script type="application/ld+json">
+        [{"@type":"Apartment","name":"A","offers":{"price":"5"}},{"@type":"Apartment","name":"B","offers":{"price":"9"}}]
+        </script>"#;
+        let (e, _) = parse(list, "https://example.invalid/list").unwrap();
+        assert_eq!(e.title, "Каталог");
+        assert!(e.price.is_empty());
+        let item_list = r#"<h1>Каталог</h1><script type="application/ld+json">{"@type":"ItemList","itemListElement":[{"item":{"@type":"Apartment","name":"A","price":"9"}}]}</script>"#;
+        assert!(
+            parse(item_list, "https://example.invalid/list")
+                .unwrap()
+                .0
+                .price
+                .is_empty()
+        );
+        let many = r#"<script type="application/ld+json">
+        {"@type":"Apartment","name":"A","offers":[{"@type":"Offer","price":"5"},{"@type":"Offer","price":"9"}],
+        "numberOfBedrooms":2,"floorSize":{"value":900,"unitCode":"FTK"}}</script>"#;
+        let e = parse(many, "https://example.invalid/flat").unwrap().0;
+        assert!(e.price.is_empty());
+        assert!(e.rooms.is_empty());
+        assert!(e.area.is_empty());
+        let aggregate = r#"<script type="application/ld+json">
+        {"@type":"Apartment","name":"A","offers":{"@type":"AggregateOffer","lowPrice":"5","highPrice":"9"}}</script>"#;
+        assert!(
+            parse(aggregate, "https://example.invalid/flat")
+                .unwrap()
+                .0
+                .price
+                .is_empty()
+        );
+        let related = r#"<h1>Квартира</h1><script type="application/ld+json">{"@type":"Apartment","name":"Реклама","url":"https://example.invalid/related","offers":{"price":"9000"}}</script>"#;
+        assert!(
+            parse(related, "https://example.invalid/flat")
+                .unwrap()
+                .0
+                .price
+                .is_empty()
+        );
+        let other_product = r#"<script type="application/ld+json">{"@type":"Product","name":"Кресло","offers":{"price":"9000"}}</script><h1>Квартира</h1>"#;
+        assert!(
+            parse(other_product, "https://example.invalid/flat")
+                .unwrap()
+                .0
+                .price
+                .is_empty()
+        );
+        assert_eq!(price_value("10 000 ₽ / м²", ""), "");
+        assert_eq!(price_value("от 5 млн", ""), "");
+        assert_eq!(price_value("100000", "GBP"), "100000 GBP");
+        assert!(area_text("900 sq ft").is_empty());
+    }
+    #[test]
+    fn parses_scoped_microdata_only() {
+        let html = r#"<html><body>
+          <div itemscope itemtype="https://schema.org/Apartment">
+            <h1 itemprop="name">Тестовая квартира</h1>
+            <div itemprop="floorSize" itemscope itemtype="https://schema.org/QuantitativeValue"><meta itemprop="value" content="41.5"><meta itemprop="unitCode" content="MTK"></div>
+            <meta itemprop="numberOfRooms" content="1">
+            <div itemprop="offers" itemscope itemtype="https://schema.org/Offer"><meta itemprop="price" content="8000000"><meta itemprop="priceCurrency" content="RUB"></div>
+            <div itemprop="address"><span itemprop="addressLocality">Москва</span><span itemprop="streetAddress">Тестовая ул.</span></div>
+          </div>
+          <footer><meta itemprop="price" content="1200"></footer>
+        </body></html>"#;
+        let (e, _) = parse(html, "https://example.invalid/flat").unwrap();
+        assert_eq!(e.price, "8000000");
+        assert_eq!(e.area, "41.5");
+        assert_eq!(e.rooms, "1");
+        assert_eq!(e.address, "Москва, Тестовая ул.");
+        let body_only = r#"<html><body><h1>Каталог</h1><div itemprop="price">1000</div><meta itemprop="price" content="1000"></body></html>"#;
+        assert!(
+            parse(body_only, "https://example.invalid/list")
+                .unwrap()
+                .0
+                .price
+                .is_empty()
+        );
+    }
+
     #[test]
     fn photo() {
         let img = image::DynamicImage::new_rgb8(30, 40);
