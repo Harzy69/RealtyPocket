@@ -9,3 +9,7 @@ IMPORT-RESULT.txt
 *.xlsx
 *.zip
 PREVIEW-TEST.png
+PREVIEW-LIGHT.png
+PREVIEW-DARK.png
+PREVIEW-EDITOR.png
+theme.txt
