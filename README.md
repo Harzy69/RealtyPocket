@@ -1,3 +1,7 @@
+Why it matters
+
+RealtyPocket helps real estate agents build a database of properties. It allows them to save properties and use this information later. This saves time by avoiding repeated property searches. Currently, I am the only person using the project. RealtyPocket is still in its first version. It has no reported downloads or stars yet.
+
 # RealtyPocket
 
 Небольшой личный каталог недвижимости для Windows. Сохраняет найденные объекты, чтобы не искать одни и те же объявления снова.
