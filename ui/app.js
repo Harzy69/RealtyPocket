@@ -2,7 +2,7 @@
 const el=id=>document.getElementById(id);
 const invoke=(name,args={})=>window.__TAURI__.core.invoke(name,args);
 const fields={Title:"title",Link:"link",Complex:"complex",Address:"address",Price:"price",Area:"area",Rooms:"rooms",Status:"status",Notes:"notes",Description:"description"};
-const blank=()=>({Id:"",Title:"",Link:"",Complex:"",Address:"",Price:"",Area:"",Rooms:"",Status:"Новый",Notes:"",Description:"",Photo:"",Updated:"",Photos:[]});
+const blank=()=>({Id:"",Title:"",Link:"",Complex:"",Address:"",Price:"",Area:"",Rooms:"",Status:"Новый",Notes:"",Description:"",Photo:"",Updated:"",Photos:[],Tags:[],CustomFields:[]});
 let rows=[],selectedId="",checked=new Set(),status="",cards=false,entry=null,draft=null,editing=false,dirty=false,busy=false,galleryIndex=0,request=0,selectionRequest=0,lastCheck=-1,searchTimer;
 const thumbnails=new Map(),pendingThumbs=new Set();let thumbEpoch=0;
 function tell(msg,error=false){el("msg").textContent=String(msg);el("msg").title=String(msg);el("msg").classList.toggle("error",error);}
@@ -11,7 +11,7 @@ function text(tag,value,cls){const t=document.createElement(tag);t.textContent=v
 function formatPrice(s){if(!s)return "Не указана";if(/^\d+$/.test(s))return Number(s).toLocaleString("ru-RU")+" ₽";return s;}
 function dateText(s){try{return new Date(s).toLocaleDateString("ru-RU")}catch{return s||""}}
 function src(p){if(!p?.Data)return "";const t=p.Data.startsWith("iVBOR")?"png":p.Data.startsWith("R0lGOD")?"gif":p.Data.startsWith("UklGR")?"webp":"jpeg";return "data:image/"+t+";base64,"+p.Data;}
-function filters(){return {query:el("search").value,status,collection_id:collectionId,min_price:el("min-price").value,max_price:el("max-price").value,min_area:el("min-area").value,max_area:el("max-area").value,rooms:el("rooms-filter").value,complex:el("complex-filter").value,address:el("address-filter").value};}
+function filters(){return {query:el("search").value,status,collection_id:collectionId,min_price:el("min-price").value,max_price:el("max-price").value,min_area:el("min-area").value,max_area:el("max-area").value,rooms:el("rooms-filter").value,complex:el("complex-filter").value,address:el("address-filter").value,tag:el("tag-filter").value,custom_name:el("custom-name-filter").value,custom_value:el("custom-value-filter").value};}
 function updateChecks(){el("selection").textContent=checked.size+" выбрано";el("select-all").checked=rows.length>0&&rows.every(r=>checked.has(r.Id));el("select-all").indeterminate=checked.size>0&&!el("select-all").checked;updateActions();}
 function checkbox(a,i){const c=document.createElement("input");c.type="checkbox";c.checked=checked.has(a.Id);c.setAttribute("aria-label","Выбрать "+a.Title);c.onclick=e=>{e.stopPropagation();toggleCheck(a.Id,i,e.shiftKey);};return c;}
 function toggleCheck(id,i,shift=false){if(shift&&lastCheck>=0){const value=!checked.has(id);for(let n=Math.min(lastCheck,i);n<=Math.max(lastCheck,i);n++){if(value)checked.add(rows[n].Id);else checked.delete(rows[n].Id);}}else if(checked.has(id))checked.delete(id);else checked.add(id);lastCheck=i;updateChecks();render();}
@@ -35,12 +35,12 @@ async function reload(resetScroll=true){let token=++request;try{const data=await
  el("count").textContent=rows.length+" из "+(collectionId?(collections.find(c=>c.id===collectionId)?.count??rows.length):data.total);const visible=new Set(rows.map(r=>r.Id));checked=new Set([...checked].filter(id=>visible.has(id)));lastCheck=-1;
  if(resetScroll)el("viewport").scrollTop=0;updateChecks();render();return data;
  }catch(e){if(token===request)fail(e);throw e;}}
-function fillForm(e){for(const [k,id]of Object.entries(fields))el("f-"+id).value=e[k]??"";}
-function readForm(){for(const [k,id]of Object.entries(fields))draft[k]=el("f-"+id).value;return draft;}
+function fillForm(e){for(const [k,id]of Object.entries(fields))el("f-"+id).value=e[k]??"";fillExtras(e);}
+function readForm(){for(const [k,id]of Object.entries(fields))draft[k]=el("f-"+id).value;readExtras(draft);return draft;}
 function activeGallery(){return (editing?draft:entry)?.Photos||[];}
 function renderGallery(){const gallery=activeGallery();galleryIndex=Math.min(Math.max(0,galleryIndex),Math.max(0,gallery.length-1));const p=gallery[galleryIndex];el("photo").hidden=!p;el("photo-placeholder").hidden=!!p;if(p){el("photo").src=src(p);}else el("photo").removeAttribute("src");el("gallery-label").textContent=p?(galleryIndex+1)+"/"+gallery.length+" · "+p.Kind:"—";el("photo-count").textContent=gallery.length+" фото";el("prev").disabled=el("next").disabled=gallery.length<2;el("remove-photo").disabled=!p;}
 function renderInspector(){el("inspector-label").textContent=editing?(draft?.Id?"Редактирование":"Новый объект"):"Карточка объекта";el("preview").hidden=editing;el("editor").hidden=!editing;el("preview-actions").hidden=editing;el("editor-actions").hidden=!editing;el("edit").disabled=el("delete").disabled=!entry;el("open-link").disabled=!entry?.Link;
- el("preview-title").textContent=entry?.Title||"Выберите объект";el("preview-address").textContent=[entry?.Complex,entry?.Address].filter(Boolean).join(" · ");el("preview-price").textContent=entry?formatPrice(entry.Price):"";el("preview-info").textContent=entry?[entry.Area?entry.Area+" м²":"",entry.Rooms?entry.Rooms+" комн.":""].filter(Boolean).join(" · "):"";el("preview-status").textContent=entry?.Status||"";el("preview-status").hidden=!entry;el("preview-notes").textContent=entry?.Notes||"Нет заметок";el("preview-desc").textContent=entry?.Description||"Нет описания";renderGallery();if(!editing)renderHistory();}
+ el("preview-title").textContent=entry?.Title||"Выберите объект";el("preview-address").textContent=[entry?.Complex,entry?.Address].filter(Boolean).join(" · ");el("preview-price").textContent=entry?formatPrice(entry.Price):"";el("preview-info").textContent=entry?[entry.Area?entry.Area+" м²":"",entry.Rooms?entry.Rooms+" комн.":""].filter(Boolean).join(" · "):"";el("preview-status").textContent=entry?.Status||"";el("preview-status").hidden=!entry;el("preview-notes").textContent=entry?.Notes||"Нет заметок";el("preview-desc").textContent=entry?.Description||"Нет описания";renderGallery();if(!editing){renderHistory();renderExtras();}}
 function confirmAction(message){const d=el("confirm");el("confirm-text").textContent=message;return new Promise(resolve=>{let done=false;const finish=v=>{if(done)return;done=true;d.close();resolve(v);};el("confirm-no").onclick=()=>finish(false);el("confirm-yes").onclick=()=>finish(true);d.oncancel=e=>{e.preventDefault();finish(false);};d.showModal();});}
 async function canDiscard(){return !editing||!dirty||await confirmAction("Отменить несохранённые изменения?");}
 async function select(id,force=false){if(busy&&!force)return;if(id===selectedId&&!editing&&!force)return;if(!force&&!await canDiscard())return;
@@ -50,17 +50,17 @@ async function newEntry(force=false){if(busy&&!force)return;if(!force&&!await ca
 function edit(){if(!entry||busy)return;draft=structuredClone(entry);editing=true;dirty=false;galleryIndex=0;fillForm(draft);renderInspector();el("inspector-content").scrollTop=0;}
 async function cancel(){if(busy||!await canDiscard())return;draft=null;editing=dirty=false;galleryIndex=0;renderInspector();}
 async function guarded(fn){if(busy)return;busy=true;const buttons=["save","fetch","add-photo","add-plan","add","browser","delete","backup","restore","export"];buttons.forEach(id=>el(id).disabled=true);try{return await fn();}catch(e){fail(e);return null}finally{busy=false;buttons.forEach(id=>el(id).disabled=false);el("delete").disabled=!entry;updateActions();}}
-async function saveEntry(){if(!draft||!editing)return null;return guarded(async()=>{readForm();const isNew=!draft.Id,group=collectionId;const saved=await invoke("save",{entry:draft});let warning="";if(isNew&&group){try{await invoke("add_to_collection",{id:group,entryIds:[saved.Id]});}catch(e){warning="Объект сохранён, но не добавлен в подборку: "+String(e);}}entry=saved;selectedId=saved.Id;draft=null;editing=dirty=false;galleryIndex=0;thumbEpoch++;thumbnails.clear();checked=new Set();await refreshCollections();await reload();renderInspector();tell(warning||"Объект сохранён.",!!warning);return saved;});}
-async function deleteEntry(){if(!entry||busy)return false;const id=entry.Id;if(!await confirmAction("Удалить объект «"+entry.Title+"» из каталога?"))return false;return guarded(async()=>{await invoke("delete",{id});entry=null;selectedId="";draft=null;editing=dirty=false;galleryIndex=0;checked.delete(id);thumbEpoch++;thumbnails.clear();await refreshCollections();await reload();renderInspector();tell("Объект удалён.");return true;});}
+async function saveEntry(){if(!draft||!editing)return null;return guarded(async()=>{readForm();const changedIdentity=!draft.Id||["Link","Title","Address","Complex","Rooms","Area"].some(k=>draft[k]!==entry?.[k]);if(changedIdentity&&!await probableDuplicate(draft))return null;const isNew=!draft.Id,group=collectionId;const saved=await invoke("save",{entry:draft});let warning="";if(isNew&&group){try{await invoke("add_to_collection",{id:group,entryIds:[saved.Id]});}catch(e){warning="Объект сохранён, но не добавлен в подборку: "+String(e);}}entry=saved;selectedId=saved.Id;draft=null;editing=dirty=false;galleryIndex=0;thumbEpoch++;thumbnails.clear();checked=new Set();await refreshCollections();await refreshTags();await reload();renderInspector();tell(warning||"Объект сохранён.",!!warning);return saved;});}
+async function deleteEntry(){if(!entry||busy)return false;const id=entry.Id;if(!await confirmAction("Удалить объект «"+entry.Title+"» из каталога?"))return false;return guarded(async()=>{await invoke("delete",{id});entry=null;selectedId="";draft=null;editing=dirty=false;galleryIndex=0;checked.delete(id);thumbEpoch++;thumbnails.clear();await refreshCollections();await refreshTags();await reload();renderInspector();tell("Объект удалён.");return true;});}
 function applyImport(e){readForm();for(const k of Object.keys(fields))if(e[k]&&k!=="Status")draft[k]=e[k];if(e.Photos?.length&&!draft.Photos.length)draft.Photos=e.Photos.slice(0,12);fillForm(draft);dirty=true;galleryIndex=0;renderGallery();tell("Проверьте извлечённые данные. Объект не сохранён автоматически.");}
 async function importBrowser(){if(busy)return;if(!editing||draft?.Id)await newEntry();if(!editing||draft?.Id)return;return guarded(async()=>{const e=await invoke("import_clipboard");applyImport(e);});}
 async function fetchUrl(){if(!editing||busy)return;return guarded(async()=>{tell("Загружаю страницу…");const e=await invoke("import_url",{url:el("f-link").value});applyImport(e);});}
 async function addPhotos(kind){if(!editing||busy)return;let left=12-draft.Photos.length;if(left<1){tell("Не более 12 изображений.",true);return;}return guarded(async()=>{const r=await invoke("pick_photos",{kind,remaining:left});if(r.photos.length){draft.Photos.push(...r.photos);galleryIndex=draft.Photos.length-1;dirty=true;renderGallery();tell("Добавлено: "+r.photos.length+". Не обработано: "+r.errors+".");}else if(r.errors)tell("Не удалось открыть выбранные изображения.",true);});}
 async function applyTheme(theme,persist=true){document.body.classList.toggle("dark",theme==="dark");el("theme").textContent=theme==="dark"?"☀ Светлая тема":"☾ Тёмная тема";if(persist)await invoke("set_theme",{theme});}
 function toggleView(){cards=!cards;el("view").textContent=cards?"Таблица":"Карточки";el("tabletitle").textContent=cards?"Карточки объектов":"Таблица объектов";el("heading").hidden=cards;el("viewport").scrollTop=0;render();}
-function reset(){for(const id of ["search","min-price","max-price","min-area","max-area","rooms-filter","complex-filter","address-filter"])el(id).value="";status="";reload().catch(()=>{});}
+function reset(){for(const id of ["search","min-price","max-price","min-area","max-area","rooms-filter","complex-filter","address-filter","tag-filter","custom-name-filter","custom-value-filter"])el(id).value="";status="";reload().catch(()=>{});}
 el("viewport").addEventListener("scroll",render,{passive:true});window.addEventListener("resize",render);
-for(const id of ["search","min-price","max-price","min-area","max-area","complex-filter","address-filter"]){el(id).addEventListener("input",()=>{clearTimeout(searchTimer);searchTimer=setTimeout(()=>reload().catch(()=>{}),130);});}
+for(const id of ["search","min-price","max-price","min-area","max-area","complex-filter","address-filter","tag-filter","custom-name-filter","custom-value-filter"]){el(id).addEventListener("input",()=>{clearTimeout(searchTimer);searchTimer=setTimeout(()=>reload().catch(()=>{}),130);});}
 el("rooms-filter").onchange=()=>reload().catch(()=>{});for(const n of document.querySelectorAll(".navbtn"))n.onclick=()=>{collectionId="";status=n.dataset.status;renderCollections();reload().catch(()=>{});};
 el("select-all").onchange=e=>{checked=e.target.checked?new Set(rows.map(r=>r.Id)):new Set();updateChecks();render();};
 el("filters-toggle").onclick=()=>{el("filter-panel").hidden=!el("filter-panel").hidden;render();};el("reset").onclick=reset;el("view").onclick=toggleView;
@@ -71,10 +71,10 @@ el("prev").onclick=()=>{const g=activeGallery();if(g.length){galleryIndex=(galle
 el("remove-photo").onclick=()=>{if(editing&&draft.Photos.length){draft.Photos.splice(galleryIndex,1);dirty=true;renderGallery();}};
 el("theme").onclick=()=>applyTheme(document.body.classList.contains("dark")?"light":"dark").catch(fail);
 el("open-link").onclick=()=>{if(entry?.Link)invoke("open_link",{url:entry.Link}).catch(fail);};el("datafolder").onclick=()=>invoke("open_data_folder").catch(fail);
-el("backup").onclick=()=>guarded(async()=>{const r=await invoke("backup");if(r)tell(r);});el("restore").onclick=async()=>{if(!await confirmAction("Добавить отсутствующие записи из резервной копии? Текущие записи не будут заменены."))return;guarded(async()=>{const r=await invoke("restore");if(r){await refreshCollections();await reload();tell(r);}});};
+el("backup").onclick=()=>guarded(async()=>{const r=await invoke("backup");if(r)tell(r);});el("restore").onclick=async()=>{if(!await confirmAction("Добавить отсутствующие записи из резервной копии? Текущие записи не будут заменены."))return;guarded(async()=>{const r=await invoke("restore");if(r){await refreshCollections();await refreshSavedSearches();await refreshTags();await reload();tell(r);}});};
 el("export").onclick=()=>guarded(async()=>{const ids=checked.size?[...checked]:rows.map(r=>r.Id);const r=await invoke("excel_export",{ids});if(r)tell(r);});
 window.addEventListener("beforeunload",e=>{if(editing&&dirty){e.preventDefault();e.returnValue="";}});
-async function init(){try{const theme=await invoke("get_theme");await applyTheme(theme,false);await refreshCollections();await reload();if(rows.length)await select(rows[0].Id,true);else await newEntry(true);tell("Готово");if(await invoke("test_mode"))await uiTest();}catch(e){fail(e);try{await invoke("test_report",{report:JSON.stringify({ok:false,error:String(e)})});}catch{}}}
+async function init(){try{const theme=await invoke("get_theme");await applyTheme(theme,false);await refreshCollections();await refreshSavedSearches();await refreshTags();await reload();if(rows.length)await select(rows[0].Id,true);else await newEntry(true);tell("Готово");if(await invoke("test_mode"))await uiTest();}catch(e){fail(e);try{await invoke("test_report",{report:JSON.stringify({ok:false,error:String(e)})});}catch{}}}
 
 let collections=[],collectionId="",collectionMode="",pendingIds=[],historyRequest=0;
 function actionIds(){return checked.size?[...checked]:(!editing&&rows.some(r=>r.Id===selectedId)?[selectedId]:[]);}
@@ -204,6 +204,118 @@ el("backup-panel").onclick=()=>showBackup().catch(fail);el("backup-close").oncli
 el("backup-folder").onclick=()=>invoke("backup_folder").catch(fail);
 el("recover-copy").onclick=async()=>{if(!await confirmAction("Открыть выбранную копию как отдельный каталог? Текущая база не будет перезаписана."))return;const b=el("recover-copy");b.disabled=true;try{const r=await invoke("recover_copy");if(r){tell(r);el("backup-status").textContent=r;}}catch(e){el("backup-status").textContent=String(e);}finally{b.disabled=false;}};
 
+
+let savedSearches=[],savedSearchMode="new",bulkReview=null,bulkSelected=new Set(),bulkPage=0;
+const filterFields={"query":"search","min_price":"min-price","max_price":"max-price","min_area":"min-area","max_area":"max-area","rooms":"rooms-filter","complex":"complex-filter","address":"address-filter","tag":"tag-filter","custom_name":"custom-name-filter","custom_value":"custom-value-filter"};
+function editCustomField(name="",value=""){
+ const row=text("div","","extra-row"),n=document.createElement("input"),v=document.createElement("input"),b=text("button","✕");
+ n.placeholder="Поле";n.setAttribute("aria-label","Название поля");n.maxLength=80;n.value=name;
+ v.placeholder="Значение";v.setAttribute("aria-label","Значение поля");v.maxLength=1000;v.value=value;
+ b.type="button";b.title="Убрать поле";b.setAttribute("aria-label","Убрать поле");b.onclick=()=>{row.remove();dirty=true;};
+ n.oninput=v.oninput=()=>dirty=true;row.append(n,v,b);el("custom-editor").append(row);
+}
+function fillExtras(e){el("f-tags").value=(e.Tags||[]).join(", ");el("custom-editor").replaceChildren();for(const f of e.CustomFields||[])editCustomField(f.Name,f.Value);}
+function readExtras(e){e.Tags=el("f-tags").value.split(",").map(x=>x.trim()).filter(Boolean);e.CustomFields=[...el("custom-editor").querySelectorAll(".extra-row")].map(r=>{const [n,v]=r.querySelectorAll("input");return {Name:n.value.trim(),Value:v.value.trim()};}).filter(f=>f.Name||f.Value);}
+function renderExtras(){
+ const g=el("preview-tags"),c=el("preview-custom"),tags=entry?.Tags||[],custom=entry?.CustomFields||[];
+ el("preview-extra").hidden=!entry||(!tags.length&&!custom.length);g.replaceChildren();c.replaceChildren();
+ if(!tags.length)g.append(text("small","Нет тегов"));
+ for(const tag of tags){const b=text("button",tag);b.type="button";b.title="Фильтр по тегу";b.onclick=()=>{el("tag-filter").value=tag;el("filter-panel").hidden=false;reload().catch(fail);};g.append(b);}
+ if(!custom.length)c.append(text("small","Нет дополнительных полей"));
+ for(const f of custom){const row=document.createElement("div");row.append(text("dt",f.Name),text("dd",f.Value));c.append(row);}
+}
+async function refreshTags(){const tags=await invoke("list_tags");el("tag-options").replaceChildren(...tags.map(tag=>{const o=document.createElement("option");o.value=tag;return o;}));}
+async function refreshSavedSearches(){
+ const prior=el("saved-search-select").value;savedSearches=await invoke("list_saved_searches");
+ const select=el("saved-search-select"),none=document.createElement("option");none.value="";none.textContent="Выберите поиск";select.replaceChildren(none);
+ for(const x of savedSearches){const o=document.createElement("option");o.value=x.id;o.textContent=x.name;select.append(o);}
+ if(savedSearches.some(x=>x.id===prior))select.value=prior;updateSavedSearchButtons();
+}
+function updateSavedSearchButtons(){const enabled=!!el("saved-search-select").value;el("saved-search-rename").disabled=!enabled;el("saved-search-delete").disabled=!enabled;}
+async function loadSavedSearch(id){
+ const search=savedSearches.find(s=>s.id===id);if(!search)return;
+ const f=search.filters||{};if(f.collection_id&&!collections.some(c=>c.id===f.collection_id)){el("saved-search-select").value="";updateSavedSearchButtons();tell("Подборка сохранённого поиска удалена. Создайте новый поиск.",true);return;}
+ if(!await canDiscard()){el("saved-search-select").value="";updateSavedSearchButtons();return;}
+ collectionId=f.collection_id||"";status=f.status||"";checked.clear();clearSelected();
+ for(const [k,v] of Object.entries(filterFields))el(v).value=f[k]||"";
+ el("filter-panel").hidden=false;renderCollections();await reload();if(rows.length)await select(rows[0].Id,true);
+ tell("Загружен поиск «"+search.name+"».");
+}
+function openSavedSearchDialog(mode){
+ savedSearchMode=mode;const s=savedSearches.find(x=>x.id===el("saved-search-select").value);
+ if(mode==="rename"&&!s)return;
+ el("saved-search-title").textContent=mode==="rename"?"Переименовать поиск":"Сохранить текущие фильтры";
+ el("saved-search-name").value=mode==="rename"?s.name:"";el("saved-search-error").textContent="";
+ el("saved-search-dialog").showModal();el("saved-search-name").focus();
+}
+async function submitSavedSearch(){
+ const input=el("saved-search-name").value.trim();const b=el("saved-search-submit");if(!input)return;
+ b.disabled=true;try{let id=el("saved-search-select").value;
+ if(savedSearchMode==="new"){const made=await invoke("create_saved_search",{name:input,filters:filters()});id=made.id;}
+ else{await invoke("rename_saved_search",{id,name:input});}
+ el("saved-search-dialog").close();await refreshSavedSearches();el("saved-search-select").value=id;updateSavedSearchButtons();tell("Поиск сохранён.");
+ }catch(e){el("saved-search-error").textContent=String(e);}finally{b.disabled=false;}
+}
+async function removeSavedSearch(){
+ const s=savedSearches.find(x=>x.id===el("saved-search-select").value);if(!s)return;
+ if(!await confirmAction("Удалить сохранённый поиск «"+s.name+"»? Объекты не изменятся."))return;
+ await invoke("delete_saved_search",{id:s.id});await refreshSavedSearches();tell("Поиск удалён.");
+}
+async function probableDuplicate(e){
+ const matches=await invoke("duplicate_matches",{entry:e});
+ if(!matches?.length||matches.some(m=>m.exact))return true;
+ const sample=matches.slice(0,3).map(m=>"• "+m.title+" ("+m.reason+")").join("\n");
+ return await confirmAction("В каталоге есть похожие объекты:\n"+sample+"\nСохранить отдельную карточку?");
+}
+function bulkMatches(row){return bulkReview?.dupes.get(row.row)||[];}
+function bulkExact(row){return bulkMatches(row).some(x=>x.exact);}
+function bulkSafe(){return (bulkReview?.preview.rows||[]).filter(r=>r.entry&&!bulkMatches(r).length).map(r=>r.row);}
+function toggleBulkCount(){const n=bulkSelected.size;el("bulk-count").textContent="Выбрано: "+n;el("bulk-save").disabled=n===0;}
+function renderBulk(){
+ const body=el("bulk-rows"),preview=bulkReview.preview,rows=preview.rows,size=60,start=bulkPage*size;
+ body.replaceChildren();
+ for(const r of rows.slice(start,start+size)){
+   const tr=document.createElement("tr"),cb=document.createElement("input");cb.type="checkbox";cb.checked=bulkSelected.has(r.row);cb.disabled=!r.entry||bulkExact(r);cb.setAttribute("aria-label","Строка "+r.row);cb.onchange=()=>{if(cb.checked)bulkSelected.add(r.row);else bulkSelected.delete(r.row);toggleBulkCount();};
+   const choice=document.createElement("td");choice.append(cb);tr.append(choice,text("td",String(r.row)));
+   const e=r.entry;const info=text("td",e?.Title||"—");if(e?.Complex)info.append(text("small",e.Complex));tr.append(info,text("td",e?formatPrice(e.Price)+" · "+(e.Area||"—")+" м²":"—"));
+   const state=document.createElement("td"),matches=bulkMatches(r);
+   if(!e){state.append(text("b","Ошибка","invalid"));for(const msg of r.errors||[])state.append(text("small",msg));}
+   else if(bulkExact(r)){state.append(text("b","Уже в базе","invalid"));for(const m of matches.filter(m=>m.exact).slice(0,3))state.append(text("small",m.title+" · "+m.reason));}
+   else if(matches.length){state.append(text("b","Похожий объект","probable"));for(const m of matches.slice(0,3))state.append(text("small",m.title+" · "+m.reason));}
+   else state.append(text("b","Готов к импорту"));
+   for(const warning of r.warnings||[])state.append(text("small",warning));
+   tr.append(state);body.append(tr);
+ }
+ el("bulk-page").textContent=(bulkPage+1)+" / "+Math.max(1,Math.ceil(rows.length/size));el("bulk-prev").disabled=bulkPage===0;el("bulk-next").disabled=start+size>=rows.length;
+ toggleBulkCount();
+}
+function showBulk(review){
+ bulkReview={preview:review.preview,dupes:new Map(review.duplicates||[])};bulkPage=0;bulkSelected=new Set(bulkSafe());
+ const p=review.preview;el("bulk-summary").textContent="Строк: "+p.total+" · корректных: "+p.valid+" · ошибочных: "+p.invalid+". Точные дубли не будут добавлены; похожие по умолчанию исключены.";
+ el("bulk-notes").textContent=(p.warnings||[]).join(" · ");el("bulk-error").textContent="";renderBulk();el("bulk-dialog").showModal();
+}
+async function openBulk(){
+ const b=el("bulk-import");b.disabled=true;try{const review=await invoke("bulk_preview");if(review)showBulk(review);}catch(e){fail(e);}finally{b.disabled=false;}
+}
+async function submitBulk(){
+ if(!bulkReview||!bulkSelected.size)return;
+ const entries=bulkReview.preview.rows.filter(r=>r.entry&&bulkSelected.has(r.row)&&!bulkExact(r)).map(r=>r.entry);
+ if(!entries.length)return;const b=el("bulk-save");b.disabled=true;el("bulk-error").textContent="";
+ try{const [added,skipped]=await invoke("bulk_save",{entries});el("bulk-dialog").close();await refreshCollections();await refreshTags();await reload();tell("Добавлено: "+added+". Пропущено: "+skipped+".");return {added,skipped};}
+ catch(e){el("bulk-error").textContent=String(e);return null;}finally{toggleBulkCount();}
+}
+el("custom-add").onclick=()=>{if(el("custom-editor").children.length<30){editCustomField();dirty=true;}else tell("Не более 30 дополнительных полей.",true);};
+el("f-tags").oninput=()=>dirty=true;
+el("saved-search-new").onclick=()=>openSavedSearchDialog("new");
+el("saved-search-rename").onclick=()=>openSavedSearchDialog("rename");
+el("saved-search-delete").onclick=()=>removeSavedSearch().catch(fail);
+el("saved-search-select").onchange=()=>{updateSavedSearchButtons();if(el("saved-search-select").value)loadSavedSearch(el("saved-search-select").value).catch(fail);};
+el("saved-search-form").onsubmit=e=>{e.preventDefault();submitSavedSearch().catch(fail);};
+el("saved-search-cancel").onclick=()=>el("saved-search-dialog").close();
+el("bulk-import").onclick=()=>openBulk().catch(fail);el("bulk-close").onclick=el("bulk-cancel").onclick=()=>el("bulk-dialog").close();
+el("bulk-safe").onclick=()=>{bulkSelected=new Set(bulkSafe());renderBulk();};el("bulk-clear").onclick=()=>{bulkSelected.clear();renderBulk();};
+el("bulk-prev").onclick=()=>{bulkPage--;renderBulk();};el("bulk-next").onclick=()=>{bulkPage++;renderBulk();};el("bulk-save").onclick=()=>submitBulk().catch(fail);
+
 function check(x,msg){if(!x)throw new Error(msg);}
 async function uiTest(){
  const initial=rows.length;check(initial>=1,"migration missing");const id=rows[0].Id;await select(id,true);const legacy=entry;check(legacy.Photos.length>=1,"gallery migration");await el("photo").decode();check(el("photo").naturalWidth>0,"photo decode");
@@ -220,6 +332,15 @@ async function uiTest(){
  checked=new Set([id]);updateChecks();const rem=removeCollection();setTimeout(()=>el("confirm-yes").click(),30);await rem;check(rows.length===1&&collections.find(c=>c.id===group.id)?.count===1,"collection remove");
  showCollectionDialog("rename");const del=deleteCollection();setTimeout(()=>el("confirm-yes").click(),30);await del;check(!collections.some(c=>c.id===group.id)&&rows.length===initial+1,"collection delete non destructive");
  await showBackup();check(el("backup-dialog").open,"backup panel");await makeBackup();check(el("backup-status").textContent.includes("Последняя полная копия"),"automatic/manual SQLite backup");el("backup-dialog").close();await select(saved.Id,true);
- const artifacts=await invoke("test_artifacts",{ids:rows.map(r=>r.Id)});check(artifacts[0]===initial+1&&artifacts[1]===initial+1,"backup/export");const promise=deleteEntry();setTimeout(()=>el("confirm-yes").click(),30);check(await promise,"delete failed");check(rows.length===initial,"delete count");await newEntry(true);el("f-title").value="Дубликат";el("f-link").value=legacy.Link;check(await saveEntry()===null,"duplicate accepted");check(el("msg").textContent.includes("уже есть"),"duplicate warning");await cancel();await select(id,true);await invoke("test_report",{report:JSON.stringify({ok:true,checks:["migration","photo","Russian search","price filter","add","save","gallery","theme","card view","edit","backup","xlsx","restore merge","delete","duplicate","collection create","collection add","collection filter","comparison","collection rename","price change","price formatting not counted","collection remove","collection delete preserves objects","full SQLite backup"],count:rows.length})});tell("UI test PASS");
+ const artifacts=await invoke("test_artifacts",{ids:rows.map(r=>r.Id)});check(artifacts[0]===initial+1&&artifacts[1]===initial+1,"backup/export");const promise=deleteEntry();setTimeout(()=>el("confirm-yes").click(),30);check(await promise,"delete failed");check(rows.length===initial,"delete count");await newEntry(true);el("f-title").value="Дубликат";el("f-link").value=legacy.Link;check(await saveEntry()===null,"duplicate accepted");check(el("msg").textContent.includes("уже есть"),"duplicate warning");await cancel();await select(id,true);
+ // Stage 1: tags / custom fields / saved searches / duplicate and bulk preview.
+ edit();el("f-tags").value="Метро, Сдача 2027";editCustomField("Этаж","12");const extras=await saveEntry();check(extras?.Tags.includes("Метро")&&extras.CustomFields.some(f=>f.Name==="Этаж"&&f.Value==="12"),"metadata save");
+ await select(id,true);check(entry.Tags.includes("Метро")&&entry.CustomFields[0].Name==="Этаж","metadata reload");el("tag-filter").value="метро";await reload();check(rows.length===1&&rows[0].Id===id,"tag filter");
+ el("tag-filter").value="";el("custom-name-filter").value="этаж";el("custom-value-filter").value="12";await reload();check(rows.length===1&&rows[0].Id===id,"custom filter");
+ openSavedSearchDialog("new");el("saved-search-name").value="QA Поиск";await submitSavedSearch();const search=savedSearches.find(s=>s.name==="QA Поиск");check(search?.filters.custom_name==="этаж","saved search create");
+ reset();await reload();check(rows.length===initial,"clear filters");await loadSavedSearch(search.id);check(rows.length===1&&rows[0].Id===id,"saved search apply");el("saved-search-select").value=search.id;openSavedSearchDialog("rename");el("saved-search-name").value="QA Поиск 2";await submitSavedSearch();check(savedSearches.some(s=>s.id===search.id&&s.name==="QA Поиск 2"),"saved search rename");el("saved-search-select").value=search.id;const rs=removeSavedSearch();setTimeout(()=>el("confirm-yes").click(),30);await rs;check(!savedSearches.some(s=>s.id===search.id),"saved search delete");reset();await reload();
+ const dup=await invoke("duplicate_matches",{entry:{...blank(),Title:"Tracking test",Link:legacy.Link+"?utm_source=qa"}});check(dup.some(d=>d.exact&&d.id===id),"tracking duplicate");
+ const xr=await invoke("test_bulk_preview");showBulk(xr);check(xr.preview.valid>=1&&xr.preview.invalid>=1&&xr.duplicates.some(([_,ds])=>ds.some(d=>d.exact))&&bulkSelected.size===1,"bulk preview valid/error/duplicate");const imported=await submitBulk();check(imported?.added===1&&rows.length===initial+1,"bulk add-only");const importedId=rows.find(r=>r.Title==="QA Импорт")?.Id;check(importedId,"bulk row");await select(importedId,true);const removeImported=deleteEntry();setTimeout(()=>el("confirm-yes").click(),30);check(await removeImported,"cleanup import");await select(id,true);
+ await invoke("test_report",{report:JSON.stringify({ok:true,checks:["migration","photo","Russian search","price filter","add","save","gallery","theme","card view","edit","backup","xlsx","restore merge","delete","duplicate","collection create","collection add","collection filter","comparison","collection rename","price change","price formatting not counted","collection remove","collection delete preserves objects","full SQLite backup","tags and custom fields save","metadata reload","tag filter","custom filter","saved search create","saved search apply","saved search rename","saved search delete","tracking duplicate","bulk preview","bulk add-only","bulk row","bulk cleanup"],count:rows.length})});tell("UI test PASS");
 }
 init();

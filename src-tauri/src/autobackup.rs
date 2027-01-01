@@ -12,7 +12,8 @@ use uuid::Uuid;
 const DB_NAME: &str = "catalog-v4.sqlite3";
 const AUTO_PREFIX: &str = "realtypocket-auto-";
 const MANUAL_PREFIX: &str = "realtypocket-manual-";
-const PRE_PREFIX: &str = "realtypocket-pre-v5-";
+const PRE_PREFIX: &str = "realtypocket-pre-v6-";
+const LEGACY_PRE_PREFIX: &str = "realtypocket-pre-v5-";
 const RETAIN_DAYS: usize = 14;
 
 fn read_only(path: &Path) -> Rp<Connection> {
@@ -145,7 +146,10 @@ fn unique_name(name: &str, prefix: &str) -> bool {
 }
 
 fn is_backup(name: &str) -> bool {
-    auto_name(name) || unique_name(name, MANUAL_PREFIX) || unique_name(name, PRE_PREFIX)
+    auto_name(name)
+        || unique_name(name, MANUAL_PREFIX)
+        || unique_name(name, PRE_PREFIX)
+        || unique_name(name, LEGACY_PRE_PREFIX)
 }
 
 fn new_unique_path(db: &Path, prefix: &str) -> Rp<PathBuf> {
@@ -153,8 +157,8 @@ fn new_unique_path(db: &Path, prefix: &str) -> Rp<PathBuf> {
     Ok(folder(db)?.join(format!("{prefix}{date}_{}.sqlite3", Uuid::new_v4())))
 }
 
-/// Safety copy before the additive v5 migration. A failed prior attempt may
-/// have left a stale copy while the user continued editing v4, so make a new
+/// Safety copy before the additive v6 migration. A failed prior attempt may
+/// have left a stale copy while the user continued editing v5, so make a new
 /// one until the successful migration marker exists.
 pub fn pre_migration(dir: &Path) -> Rp<Option<PathBuf>> {
     let db = dir.join(DB_NAME);
@@ -179,7 +183,7 @@ pub fn pre_migration(dir: &Path) -> Rp<Option<PathBuf>> {
             return Err("Существующая база не распознана; миграция остановлена.".into());
         }
         let marker: Option<String> = c
-            .query_row("SELECT value FROM meta WHERE key='migration_v5'", [], |r| {
+            .query_row("SELECT value FROM meta WHERE key='migration_v6'", [], |r| {
                 r.get(0)
             })
             .optional()
@@ -372,9 +376,22 @@ mod tests {
         let db = dir.path().join(DB_NAME);
         assert!(pre_migration(dir.path()).unwrap().is_none());
         let source = fixture(&db);
-        let pre = pre_migration(dir.path()).unwrap().unwrap();
         source
             .execute("INSERT INTO meta VALUES('migration_v5','complete')", [])
+            .unwrap();
+        let old_pre = new_unique_path(&db, LEGACY_PRE_PREFIX).unwrap();
+        write_snapshot(&db, &old_pre).unwrap();
+        assert_eq!(latest(&db).unwrap().unwrap(), old_pre);
+        let pre = pre_migration(dir.path()).unwrap().unwrap();
+        assert!(
+            pre.file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with(PRE_PREFIX)
+        );
+        source
+            .execute("INSERT INTO meta VALUES('migration_v6','complete')", [])
             .unwrap();
         assert!(pre_migration(dir.path()).unwrap().is_none());
         let manual = manual(&db).unwrap();
@@ -414,6 +431,7 @@ mod tests {
         assert_eq!(count, RETAIN_DAYS);
         assert!(manual.exists());
         assert!(pre.exists());
+        assert!(old_pre.exists());
         assert_eq!(fs::read(unrelated).unwrap(), b"private");
         assert_eq!(fs::read(malformed).unwrap(), b"private");
         assert!(latest(&db).unwrap().is_some());

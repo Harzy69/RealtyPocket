@@ -1,6 +1,6 @@
 [package]
 name = "realtypocket"
-version = "5.0.0"
+version = "6.0.0"
 edition = "2024"
 description = "Local property catalog for real estate agents"
 license = "MIT"
@@ -22,6 +22,9 @@ open = "=5.4.5"
 tempfile = "=3.27.0"
 uuid = { version = "=1.23.1", features = ["v4"] }
 time = { version = "=0.3.55", features = ["formatting"] }
+calamine = "=0.41.0"
+csv = "=1.4.0"
+zip = { version = "=9.10.1", default-features = false, features = ["deflate"] }
 [build-dependencies]
 tauri-build = "=2.8.1"
 [profile.release]

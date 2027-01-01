@@ -1,5 +1,7 @@
 #![cfg_attr(all(not(debug_assertions), not(test)), windows_subsystem = "windows")]
 mod autobackup;
+mod bulk_import;
+mod duplicate;
 mod importer;
 mod model;
 mod store;
@@ -73,6 +75,96 @@ fn remove_from_collection(s: State<'_, AppState>, id: String, entry_ids: Vec<Str
         return Err("Выберите от 1 до 100 000 объектов.".into());
     }
     s.store()?.remove_from_collection(&id, &entry_ids)
+}
+#[tauri::command]
+fn list_tags(s: State<'_, AppState>) -> Rp<Vec<String>> {
+    s.store()?.list_tags()
+}
+#[tauri::command]
+fn list_saved_searches(s: State<'_, AppState>) -> Rp<Vec<SavedSearch>> {
+    s.store()?.list_saved_searches()
+}
+#[tauri::command]
+fn create_saved_search(s: State<'_, AppState>, name: String, filters: Filters) -> Rp<SavedSearch> {
+    s.store()?.create_saved_search(&name, &filters)
+}
+#[tauri::command]
+fn rename_saved_search(s: State<'_, AppState>, id: String, name: String) -> Rp<()> {
+    s.store()?.rename_saved_search(&id, &name)
+}
+#[tauri::command]
+fn delete_saved_search(s: State<'_, AppState>, id: String) -> Rp<()> {
+    s.store()?.delete_saved_search(&id)
+}
+#[tauri::command]
+async fn duplicate_matches(
+    s: State<'_, AppState>,
+    entry: Entry,
+) -> Rp<Vec<duplicate::DuplicateMatch>> {
+    let store = s.store()?;
+    work(move || {
+        Ok(duplicate::find(
+            &entry,
+            &store.list(&Filters::default())?.rows,
+        ))
+    })
+    .await
+}
+#[derive(serde::Serialize)]
+struct BulkReview {
+    preview: bulk_import::Preview,
+    duplicates: Vec<(usize, Vec<duplicate::DuplicateMatch>)>,
+}
+fn review_bulk(store: &Store, path: &Path) -> Rp<BulkReview> {
+    let preview = bulk_import::read(path)?;
+    let (ids, candidates): (Vec<usize>, Vec<Entry>) = preview
+        .rows
+        .iter()
+        .filter_map(|r| r.entry.as_ref().map(|e| (r.row, e.clone())))
+        .unzip();
+    let matches = duplicate::find_batch(&candidates, &store.list(&Filters::default())?.rows);
+    Ok(BulkReview {
+        preview,
+        duplicates: ids
+            .into_iter()
+            .zip(matches)
+            .filter(|(_, matches)| !matches.is_empty())
+            .collect(),
+    })
+}
+#[tauri::command]
+async fn bulk_preview(s: State<'_, AppState>) -> Rp<Option<BulkReview>> {
+    let store = s.store()?;
+    work(move || {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Выберите таблицу объектов")
+            .add_filter("Excel или CSV", &["xlsx", "csv", "tsv"])
+            .pick_file()
+        else {
+            return Ok(None);
+        };
+        review_bulk(&store, &path).map(Some)
+    })
+    .await
+}
+#[tauri::command]
+async fn bulk_save(s: State<'_, AppState>, entries: Vec<Entry>) -> Rp<(usize, usize)> {
+    if entries.is_empty() || entries.len() > 2000 {
+        return Err("Выберите от 1 до 2000 строк.".into());
+    }
+    let store = s.store()?;
+    work(move || store.bulk_save(entries)).await
+}
+#[tauri::command]
+fn test_bulk_preview(s: State<'_, AppState>) -> Rp<BulkReview> {
+    let report = s
+        .test_report
+        .as_ref()
+        .ok_or("Тестовый режим не активирован.")?;
+    let dir = report.parent().ok_or("Нет папки теста.")?;
+    let path = dir.join("gui-bulk-fixture.csv");
+    std::fs::write(&path, "Название;Ссылка;ЖК;Адрес;Цена;Площадь;Комнаты\nQA Импорт;https://example.invalid/bulk;QA ЖК;Тестовая;12500000;50;2\nДублирующая ссылка;https://example.invalid/legacy?utm_source=qa;Другой;Тестовая;9800000;37,8;1\n;bad-url;;;;;\n").map_err(err)?;
+    review_bulk(&s.store()?, &path)
 }
 #[tauri::command]
 fn price_history(s: State<'_, AppState>, id: String) -> Rp<Vec<PriceChange>> {
@@ -426,6 +518,15 @@ fn main() {
             delete_collection,
             add_to_collection,
             remove_from_collection,
+            list_tags,
+            list_saved_searches,
+            create_saved_search,
+            rename_saved_search,
+            delete_saved_search,
+            duplicate_matches,
+            bulk_preview,
+            bulk_save,
+            test_bulk_preview,
             price_history,
             backup_status,
             backup_now,

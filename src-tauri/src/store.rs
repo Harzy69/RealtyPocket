@@ -26,7 +26,13 @@ CREATE TABLE IF NOT EXISTS photos(entry_id TEXT NOT NULL REFERENCES entries(id) 
 CREATE TABLE IF NOT EXISTS collections(id TEXT PRIMARY KEY,name TEXT NOT NULL,name_key TEXT NOT NULL UNIQUE);
 CREATE TABLE IF NOT EXISTS collection_members(collection_id TEXT NOT NULL REFERENCES collections(id) ON DELETE CASCADE,entry_id TEXT NOT NULL REFERENCES entries(id) ON DELETE CASCADE,PRIMARY KEY(collection_id,entry_id));
 CREATE INDEX IF NOT EXISTS idx_collection_members_entry ON collection_members(entry_id);
-CREATE TABLE IF NOT EXISTS price_history(entry_id TEXT NOT NULL REFERENCES entries(id) ON DELETE CASCADE,seq INTEGER NOT NULL,changed_at TEXT NOT NULL,old_price REAL,new_price REAL NOT NULL,old_price_text TEXT,new_price_text TEXT NOT NULL,PRIMARY KEY(entry_id,seq));";
+CREATE TABLE IF NOT EXISTS price_history(entry_id TEXT NOT NULL REFERENCES entries(id) ON DELETE CASCADE,seq INTEGER NOT NULL,changed_at TEXT NOT NULL,old_price REAL,new_price REAL NOT NULL,old_price_text TEXT,new_price_text TEXT NOT NULL,PRIMARY KEY(entry_id,seq));
+CREATE TABLE IF NOT EXISTS entry_extras(entry_id TEXT PRIMARY KEY NOT NULL REFERENCES entries(id) ON DELETE CASCADE,tags_json TEXT NOT NULL,fields_json TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS entry_tags(entry_id TEXT NOT NULL REFERENCES entries(id) ON DELETE CASCADE,tag TEXT NOT NULL,tag_key TEXT NOT NULL,PRIMARY KEY(entry_id,tag_key));
+CREATE INDEX IF NOT EXISTS idx_entry_tags_key ON entry_tags(tag_key);
+CREATE TABLE IF NOT EXISTS entry_custom_search(entry_id TEXT NOT NULL REFERENCES entries(id) ON DELETE CASCADE,name_key TEXT NOT NULL,value_key TEXT NOT NULL,PRIMARY KEY(entry_id,name_key));
+CREATE INDEX IF NOT EXISTS idx_entry_custom_name ON entry_custom_search(name_key);
+CREATE TABLE IF NOT EXISTS saved_searches(id TEXT PRIMARY KEY,name TEXT NOT NULL,name_key TEXT NOT NULL UNIQUE,filters_json TEXT NOT NULL);";
 fn from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Entry> {
     Ok(Entry {
         id: r.get(0)?,
@@ -59,6 +65,76 @@ fn gallery(c: &Connection, id: &str) -> Rp<Vec<Photo>> {
     rows.collect::<Result<Vec<_>, _>>().map_err(err)
 }
 fn put(c: &Connection, e: &Entry) -> Rp<()> {
+    put_core(c, e)?;
+    let tags_json = serde_json::to_string(&e.tags).map_err(err)?;
+    let fields_json = serde_json::to_string(&e.custom_fields).map_err(err)?;
+    let old: Option<(String, String)> = c
+        .query_row(
+            "SELECT tags_json,fields_json FROM entry_extras WHERE entry_id=?",
+            [&e.id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(err)?;
+    if old
+        .as_ref()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .unwrap_or(("[]", "[]"))
+        == (tags_json.as_str(), fields_json.as_str())
+    {
+        return Ok(());
+    }
+    if e.tags.is_empty() && e.custom_fields.is_empty() {
+        c.execute("DELETE FROM entry_extras WHERE entry_id=?", [&e.id])
+            .map_err(err)?;
+    } else {
+        c.execute("INSERT INTO entry_extras(entry_id,tags_json,fields_json) VALUES(?,?,?) ON CONFLICT(entry_id) DO UPDATE SET tags_json=excluded.tags_json,fields_json=excluded.fields_json",params![e.id,tags_json,fields_json]).map_err(err)?;
+    }
+    c.execute("DELETE FROM entry_tags WHERE entry_id=?", [&e.id])
+        .map_err(err)?;
+    c.execute("DELETE FROM entry_custom_search WHERE entry_id=?", [&e.id])
+        .map_err(err)?;
+    for tag in &e.tags {
+        c.execute(
+            "INSERT INTO entry_tags(entry_id,tag,tag_key) VALUES(?,?,?)",
+            params![e.id, tag, tag.to_lowercase()],
+        )
+        .map_err(err)?;
+    }
+    for field in &e.custom_fields {
+        c.execute(
+            "INSERT INTO entry_custom_search(entry_id,name_key,value_key) VALUES(?,?,?)",
+            params![e.id, field.name.to_lowercase(), field.value.to_lowercase()],
+        )
+        .map_err(err)?;
+    }
+    Ok(())
+}
+fn load_extras(c: &Connection, e: &mut Entry) -> Rp<()> {
+    if let Some((tags, fields)) = c
+        .query_row(
+            "SELECT tags_json,fields_json FROM entry_extras WHERE entry_id=?",
+            [&e.id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()
+        .map_err(err)?
+    {
+        e.tags = serde_json::from_str(&tags).map_err(err)?;
+        e.custom_fields = serde_json::from_str(&fields).map_err(err)?;
+    }
+    Ok(())
+}
+fn json_col<T: serde::de::DeserializeOwned>(
+    r: &rusqlite::Row<'_>,
+    idx: usize,
+) -> rusqlite::Result<T> {
+    let raw: String = r.get(idx)?;
+    serde_json::from_str(&raw).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(idx, rusqlite::types::Type::Text, Box::new(e))
+    })
+}
+fn put_core(c: &Connection, e: &Entry) -> Rp<()> {
     let room_num = if e.rooms.to_lowercase().contains("студ") {
         Some(0.0)
     } else {
@@ -89,6 +165,35 @@ fn collection_name(name: &str) -> Rp<(String, String)> {
     Ok((name.into(), name.to_lowercase()))
 }
 
+fn saved_search_name(name: &str) -> Rp<(String, String)> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 120 || name.chars().any(char::is_control) {
+        return Err("Введите название сохранённого поиска (1–120 символов).".into());
+    }
+    Ok((name.into(), name.to_lowercase()))
+}
+fn filters_json(filters: &Filters) -> Rp<String> {
+    let json = serde_json::to_string(filters).map_err(err)?;
+    if json.len() > 64 * 1024 {
+        return Err("Сохранённый поиск содержит слишком длинные фильтры.".into());
+    }
+    Ok(json)
+}
+fn saved_searches(c: &Connection) -> Rp<Vec<SavedSearch>> {
+    let mut st = c
+        .prepare("SELECT id,name,filters_json FROM saved_searches ORDER BY name_key,id")
+        .map_err(err)?;
+    let rows = st
+        .query_map([], |r| {
+            Ok(SavedSearch {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                filters: json_col(r, 2)?,
+            })
+        })
+        .map_err(err)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(err)
+}
 fn check_collection(c: &Connection, id: &str) -> Rp<()> {
     let exists: bool = c
         .query_row(
@@ -172,6 +277,8 @@ struct BackupDocument {
     entries: Vec<Entry>,
     collections: Vec<BackupCollection>,
     price_history: Vec<BackupHistory>,
+    #[serde(default)]
+    saved_searches: Vec<SavedSearch>,
 }
 
 fn read_backup(path: &Path) -> Rp<BackupDocument> {
@@ -200,14 +307,15 @@ fn read_backup(path: &Path) -> Rp<BackupDocument> {
         |e| format!("Не удалось прочитать резервную копию: {e}. Исходный файл сохранён.");
     let mut doc = if first == Some(b'[') {
         BackupDocument {
-            version: 5,
+            version: 6,
             entries: serde_json::from_reader(r).map_err(parse_err)?,
             collections: vec![],
             price_history: vec![],
+            saved_searches: vec![],
         }
     } else {
         let doc: BackupDocument = serde_json::from_reader(r).map_err(parse_err)?;
-        if doc.version != 5 {
+        if !matches!(doc.version, 5 | 6) {
             return Err("Неподдерживаемая версия резервной копии.".into());
         }
         doc
@@ -221,6 +329,7 @@ fn read_backup(path: &Path) -> Rp<BackupDocument> {
             );
         }
         entry.normalize_gallery();
+        entry.normalize_extras()?;
         if entry.status.is_empty() {
             entry.status = "Новый".into()
         }
@@ -255,12 +364,26 @@ fn read_backup(path: &Path) -> Rp<BackupDocument> {
             previous = Some((change.new_price, change.new_price_text.as_str()));
         }
     }
+    let (mut saved_ids, mut saved_names) = (HashSet::new(), HashSet::new());
+    for saved in &doc.saved_searches {
+        let (_, name_key) = saved_search_name(&saved.name)?;
+        if saved.id.is_empty()
+            || !saved_ids.insert(saved.id.clone())
+            || !saved_names.insert(name_key)
+        {
+            return Err("Некорректные данные сохранённых поисков в копии.".into());
+        }
+        filters_json(&saved.filters)?;
+    }
     Ok(doc)
 }
 
 fn read_legacy(path: &Path) -> Rp<Vec<Entry>> {
     let doc = read_backup(path)?;
-    if !doc.collections.is_empty() || !doc.price_history.is_empty() {
+    if !doc.collections.is_empty()
+        || !doc.price_history.is_empty()
+        || !doc.saved_searches.is_empty()
+    {
         return Err("Для этой копии используйте функцию «Восстановить JSON».".into());
     }
     Ok(doc.entries)
@@ -339,6 +462,30 @@ impl Store {
             }
             t.execute("INSERT INTO meta(key,value) VALUES('migration_v5','complete') ON CONFLICT(key) DO UPDATE SET value=excluded.value", []).map_err(err)?;
         }
+        let v6: Option<String> = t
+            .query_row("SELECT value FROM meta WHERE key='migration_v6'", [], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(err)?;
+        if v6.as_deref() != Some("complete") {
+            let links = {
+                let mut st = t.prepare("SELECT id,link FROM entries").map_err(err)?;
+                let rows = st
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                    .map_err(err)?;
+                rows.collect::<Result<Vec<_>, _>>().map_err(err)?
+            };
+            // Canonicalize link keys but never delete existing duplicates.
+            for (id, link) in links {
+                t.execute(
+                    "UPDATE entries SET link_key=? WHERE id=?",
+                    params![key(&link), id],
+                )
+                .map_err(err)?;
+            }
+            t.execute("INSERT INTO meta(key,value) VALUES('migration_v6','complete') ON CONFLICT(key) DO UPDATE SET value=excluded.value",[]).map_err(err)?;
+        }
         t.commit().map_err(err)?;
         Ok(s)
     }
@@ -358,6 +505,26 @@ impl Store {
         if !f.collection_id.is_empty() {
             clauses.push("EXISTS(SELECT 1 FROM collection_members WHERE entry_id=entries.id AND collection_id=?)".into());
             args.push(Value::Text(f.collection_id.clone()));
+        }
+        if !f.tag.trim().is_empty() {
+            clauses.push(
+                "EXISTS(SELECT 1 FROM entry_tags WHERE entry_id=entries.id AND tag_key=?)".into(),
+            );
+            args.push(Value::Text(f.tag.trim().to_lowercase()));
+        }
+        if !f.custom_name.trim().is_empty() || !f.custom_value.trim().is_empty() {
+            let mut field =
+                String::from("EXISTS(SELECT 1 FROM entry_custom_search WHERE entry_id=entries.id");
+            if !f.custom_name.trim().is_empty() {
+                field.push_str(" AND name_key=?");
+                args.push(Value::Text(f.custom_name.trim().to_lowercase()));
+            }
+            if !f.custom_value.trim().is_empty() {
+                field.push_str(" AND instr(value_key,?)>0");
+                args.push(Value::Text(f.custom_value.trim().to_lowercase()));
+            }
+            field.push(')');
+            clauses.push(field);
         }
         for word in f.query.to_lowercase().split_whitespace() {
             clauses.push("instr(search_key,?)>0".into());
@@ -427,7 +594,7 @@ impl Store {
             clauses.join(" AND ")
         };
         let sql = format!(
-            "SELECT id,title,complex,address,price,area,rooms,status,updated,link,(SELECT count(*) FROM photos WHERE entry_id=entries.id),price_num,area_num FROM entries WHERE {cond} ORDER BY updated DESC,id"
+            "SELECT id,title,complex,address,price,area,rooms,status,updated,link,(SELECT count(*) FROM photos WHERE entry_id=entries.id),price_num,area_num,COALESCE((SELECT tags_json FROM entry_extras WHERE entry_id=entries.id),'[]'),COALESCE((SELECT fields_json FROM entry_extras WHERE entry_id=entries.id),'[]') FROM entries WHERE {cond} ORDER BY updated DESC,id"
         );
         let mut st = c.prepare(&sql).map_err(err)?;
         let result = st
@@ -446,6 +613,8 @@ impl Store {
                     photo_count: r.get(10)?,
                     price_num: r.get(11)?,
                     area_num: r.get(12)?,
+                    tags: json_col(r, 13)?,
+                    custom_fields: json_col(r, 14)?,
                 })
             })
             .map_err(err)?;
@@ -480,6 +649,7 @@ impl Store {
             .map_err(err)?
             .ok_or("Объект не найден.")?;
         e.photos = gallery(&c, id)?;
+        load_extras(&c, &mut e)?;
         Ok(e)
     }
     pub fn thumb(&self, id: &str) -> Rp<Option<Photo>> {
@@ -508,7 +678,15 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(err)?;
         let k = key(&e.link);
-        if !k.is_empty() {
+        let previous_key: Option<String> = t
+            .query_row("SELECT link_key FROM entries WHERE id=?", [&e.id], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(err)?;
+        // Canonicalization may uncover existing duplicate rows during migration.
+        // Leave those rows intact and editable while rejecting new collisions.
+        if !k.is_empty() && previous_key.as_deref() != Some(k.as_str()) {
             let dup: Option<String> = t
                 .query_row(
                     "SELECT title FROM entries WHERE link_key=? AND id<>? LIMIT 1",
@@ -525,6 +703,42 @@ impl Store {
         observe_price(&t, &e.id, &e.price, &e.updated)?;
         t.commit().map_err(err)?;
         Ok(e)
+    }
+    /// Atomically add reviewed candidates; never overwrite existing records.
+    /// Exact duplicates by canonical URL or explicit ID are harmless skips.
+    pub fn bulk_save(&self, entries: Vec<Entry>) -> Rp<(usize, usize)> {
+        if entries.len() > 10000 {
+            return Err("За один раз можно добавить не более 10 000 объектов.".into());
+        }
+        let mut c = self.connect()?;
+        let t = c
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(err)?;
+        let (mut added, mut skipped) = (0, 0);
+        for mut e in entries {
+            validate(&mut e)?;
+            if e.id.is_empty() {
+                e.id = uuid::Uuid::new_v4().to_string();
+            }
+            let k = key(&e.link);
+            let exists: bool = t
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM entries WHERE id=? OR (?<>'' AND link_key=?))",
+                    params![e.id, k, k],
+                    |r| r.get(0),
+                )
+                .map_err(err)?;
+            if exists {
+                skipped += 1;
+                continue;
+            }
+            e.updated = now();
+            put(&t, &e)?;
+            observe_price(&t, &e.id, &e.price, &e.updated)?;
+            added += 1;
+        }
+        t.commit().map_err(err)?;
+        Ok((added, skipped))
     }
     pub fn delete(&self, id: &str) -> Rp<()> {
         let c = self.connect()?;
@@ -645,6 +859,62 @@ impl Store {
         let c = self.connect()?;
         price_changes(&c, id)
     }
+    pub fn list_tags(&self) -> Rp<Vec<String>> {
+        let c = self.connect()?;
+        let mut st = c
+            .prepare("SELECT MIN(tag) FROM entry_tags GROUP BY tag_key ORDER BY tag_key")
+            .map_err(err)?;
+        let rows = st.query_map([], |r| r.get(0)).map_err(err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(err)
+    }
+    pub fn list_saved_searches(&self) -> Rp<Vec<SavedSearch>> {
+        saved_searches(&self.connect()?)
+    }
+    pub fn create_saved_search(&self, name: &str, filters: &Filters) -> Rp<SavedSearch> {
+        let (name, name_key) = saved_search_name(name)?;
+        let json = filters_json(filters)?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let c = self.connect()?;
+        if c.execute(
+            "INSERT OR IGNORE INTO saved_searches(id,name,name_key,filters_json) VALUES(?,?,?,?)",
+            params![id, name, name_key, json],
+        )
+        .map_err(err)?
+            == 0
+        {
+            return Err("Сохранённый поиск с таким названием уже существует.".into());
+        }
+        Ok(SavedSearch {
+            id,
+            name,
+            filters: filters.clone(),
+        })
+    }
+    pub fn rename_saved_search(&self, id: &str, name: &str) -> Rp<()> {
+        let (name, name_key) = saved_search_name(name)?;
+        let c = self.connect()?;
+        if c.execute(
+            "UPDATE OR IGNORE saved_searches SET name=?,name_key=? WHERE id=?",
+            params![name, name_key, id],
+        )
+        .map_err(err)?
+            == 0
+        {
+            return Err("Поиск не найден или такое название уже существует.".into());
+        }
+        Ok(())
+    }
+    pub fn delete_saved_search(&self, id: &str) -> Rp<()> {
+        if self
+            .connect()?
+            .execute("DELETE FROM saved_searches WHERE id=?", [id])
+            .map_err(err)?
+            == 0
+        {
+            return Err("Сохранённый поиск уже удалён.".into());
+        }
+        Ok(())
+    }
     pub fn theme(&self) -> Rp<String> {
         let c = self.connect()?;
         Ok(
@@ -682,6 +952,7 @@ impl Store {
         let mut price_history = Vec::new();
         for e in &mut entries {
             e.photos = gallery(&t, &e.id)?;
+            load_extras(&t, e)?;
             let mut changes = price_changes(&t, &e.id)?;
             changes.reverse();
             if !changes.is_empty() {
@@ -711,13 +982,15 @@ impl Store {
             let rows = st.query_map([&folder.id], |r| r.get(0)).map_err(err)?;
             folder.entry_ids = rows.collect::<Result<Vec<String>, _>>().map_err(err)?;
         }
+        let saved_searches = saved_searches(&t)?;
         t.commit().map_err(err)?;
         let count = entries.len();
         let doc = BackupDocument {
-            version: 5,
+            version: 6,
             entries,
             collections,
             price_history,
+            saved_searches,
         };
         // Do not allow the JSON export to replace the active SQLite database.
         if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
@@ -812,6 +1085,12 @@ impl Store {
                 }
             }
         }
+        for saved in doc.saved_searches {
+            let (name, name_key) = saved_search_name(&saved.name)?;
+            let json = filters_json(&saved.filters)?;
+            // Preserve all existing searches, including their current filters.
+            t.execute("INSERT OR IGNORE INTO saved_searches(id,name,name_key,filters_json) VALUES(?,?,?,?)",params![saved.id,name,name_key,json]).map_err(err)?;
+        }
         let added = added_ids.len();
         t.commit().map_err(err)?;
         Ok((added, skipped))
@@ -836,6 +1115,8 @@ impl Store {
             "Описание",
             "Изображения",
             "Обновлено",
+            "Метки (JSON)",
+            "Доп. поля (JSON)",
         ];
         sheet.set_freeze_panes(1, 0).map_err(err)?;
         let bold = Format::new().set_bold();
@@ -864,7 +1145,10 @@ impl Store {
                 )
                 .optional()
                 .map_err(err)?;
-            let Some(e) = e else { continue };
+            let Some(mut e) = e else { continue };
+            load_extras(&c, &mut e)?;
+            let tags_json = serde_json::to_string(&e.tags).map_err(err)?;
+            let custom_json = serde_json::to_string(&e.custom_fields).map_err(err)?;
             let cells = [
                 (0, &e.title),
                 (1, &e.complex),
@@ -877,6 +1161,8 @@ impl Store {
                 (10, &e.notes),
                 (11, &e.description),
                 (13, &e.updated),
+                (14, &tags_json),
+                (15, &custom_json),
             ];
             for (col, val) in cells {
                 let safe: String = val
@@ -1017,13 +1303,13 @@ mod tests {
             .unwrap();
             let mut original = demo();
             original.normalize_gallery();
-            put(&c, &original).unwrap();
+            put_core(&c, &original).unwrap();
             let mut unknown = original.clone();
             unknown.id = "unknown-old".into();
             unknown.title = "Неизвестная цена".into();
             unknown.link.clear();
             unknown.price = "от 12 млн".into();
-            put(&c, &unknown).unwrap();
+            put_core(&c, &unknown).unwrap();
             c.execute(
                 "UPDATE entries SET price_num=12000000 WHERE id='unknown-old'",
                 [],
@@ -1210,6 +1496,260 @@ mod tests {
         );
     }
 
+    #[test]
+    fn v5_migration_extras_filters_saved_searches_and_roundtrip() {
+        let src = tempfile::tempdir().unwrap();
+        let db_path = src.path().join(DB);
+        {
+            let c = Connection::open(&db_path).unwrap();
+            let old_schema = SCHEMA
+                .split("CREATE TABLE IF NOT EXISTS entry_extras")
+                .next()
+                .unwrap();
+            c.execute_batch(old_schema).unwrap();
+            c.execute("INSERT INTO meta(key,value) VALUES('migration_v3','complete'),('migration_v5','complete')",[]).unwrap();
+            let mut original = demo();
+            original.normalize_gallery();
+            original.link = "https://example.invalid/listing?id=1&utm_source=old".into();
+            put_core(&c, &original).unwrap();
+            c.execute(
+                "UPDATE entries SET link_key=? WHERE id=?",
+                params![original.link, original.id],
+            )
+            .unwrap();
+            observe_price(&c, &original.id, &original.price, &original.updated).unwrap();
+        }
+        let s = Store::init(src.path().to_path_buf()).unwrap();
+        let mut e = s.detail("legacy-1").unwrap();
+        assert!(e.tags.is_empty());
+        assert!(e.custom_fields.is_empty());
+        assert_eq!(s.price_history(&e.id).unwrap().len(), 1);
+        assert_eq!(e.photos[0].data, "legacy-image");
+        let tracked = Entry {
+            title: "Дубликат".into(),
+            link: "https://example.invalid/listing?id=1".into(),
+            status: "Новый".into(),
+            ..Entry::default()
+        };
+        assert!(s.save(tracked).is_err());
+        e.tags = vec![" Центр ".into(), "ЦЕНТР".into(), "Тихий двор".into()];
+        e.custom_fields = vec![
+            CustomField {
+                name: " Этаж ".into(),
+                value: "Высокий".into(),
+            },
+            CustomField {
+                name: "Ремонт".into(),
+                value: "Без отделки".into(),
+            },
+        ];
+        e = s.save(e).unwrap();
+        assert_eq!(e.tags, vec!["Центр", "Тихий двор"]);
+        assert_eq!(s.detail(&e.id).unwrap(), e);
+        let rows = s
+            .list(&Filters {
+                query: "тиХИЙ ЭТАЖ ОТДЕЛКИ".into(),
+                tag: "цЕНТР".into(),
+                custom_name: "ЭТАЖ".into(),
+                custom_value: "вЫСОК".into(),
+                ..Filters::default()
+            })
+            .unwrap()
+            .rows;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].tags, e.tags);
+        assert_eq!(rows[0].custom_fields, e.custom_fields);
+        assert!(
+            s.list(&Filters {
+                tag: "цент".into(),
+                ..Filters::default()
+            })
+            .unwrap()
+            .rows
+            .is_empty()
+        );
+        assert!(
+            s.list(&Filters {
+                custom_name: "Этаж".into(),
+                custom_value: "отделки".into(),
+                ..Filters::default()
+            })
+            .unwrap()
+            .rows
+            .is_empty()
+        );
+        assert_eq!(s.list_tags().unwrap().len(), 2);
+        let folder = s.create_collection("Покупатель").unwrap();
+        s.add_to_collection(&folder.id, &[e.id.clone()]).unwrap();
+        let filters = Filters {
+            query: "Северный".into(),
+            collection_id: folder.id.clone(),
+            tag: "Центр".into(),
+            custom_name: "Этаж".into(),
+            custom_value: "Высокий".into(),
+            min_price: "8 млн".into(),
+            ..Filters::default()
+        };
+        let saved = s.create_saved_search(" Мой поиск ", &filters).unwrap();
+        assert_eq!(saved.name, "Мой поиск");
+        assert!(
+            s.create_saved_search("МОЙ ПОИСК", &Filters::default())
+                .is_err()
+        );
+        s.rename_saved_search(&saved.id, "Переименовано").unwrap();
+        let list = s.list_saved_searches().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].filters, filters);
+        assert_eq!(s.list(&list[0].filters).unwrap().rows.len(), 1);
+        let reopened = Store::init(src.path().to_path_buf()).unwrap();
+        assert_eq!(reopened.list_saved_searches().unwrap(), list);
+        let backup = src.path().join("v6.json");
+        s.backup(&backup).unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let out = Store::init(dst.path().to_path_buf()).unwrap();
+        assert_eq!(out.restore(&backup).unwrap(), (1, 0));
+        assert_eq!(out.detail(&e.id).unwrap(), e);
+        assert_eq!(out.list_saved_searches().unwrap(), list);
+        assert_eq!(out.list(&filters).unwrap().rows.len(), 1);
+        assert_eq!(
+            out.price_history(&e.id).unwrap(),
+            s.price_history(&e.id).unwrap()
+        );
+        out.rename_saved_search(&saved.id, "Локальная версия")
+            .unwrap();
+        let mut edited = out.detail(&e.id).unwrap();
+        edited.tags.clear();
+        edited.custom_fields.clear();
+        out.save(edited).unwrap();
+        assert!(out.list_tags().unwrap().is_empty());
+        assert!(out.list(&filters).unwrap().rows.is_empty());
+        assert_eq!(out.restore(&backup).unwrap(), (0, 1));
+        assert_eq!(
+            out.list_saved_searches().unwrap()[0].name,
+            "Локальная версия"
+        );
+        assert!(out.detail(&e.id).unwrap().tags.is_empty());
+        out.delete_saved_search(&saved.id).unwrap();
+        assert!(out.list_saved_searches().unwrap().is_empty());
+
+        // Older object-form v5 backups, as well as arrays, remain supported.
+        let old_json = src.path().join("old-v5.json");
+        let old_doc = serde_json::json!({"version":5,"entries":[{"Id":"v5-only","Title":"Старая","Status":"Новый","Price":"8 млн"}],"collections":[],"price_history":[]});
+        fs::write(&old_json, serde_json::to_vec(&old_doc).unwrap()).unwrap();
+        assert_eq!(out.restore(&old_json).unwrap(), (1, 0));
+        assert!(out.detail("v5-only").unwrap().tags.is_empty());
+        assert_eq!(
+            out.price_history("v5-only").unwrap()[0].new_price,
+            8_000_000.0
+        );
+    }
+
+    #[test]
+    fn bulk_add_is_atomic_canonical_and_never_overwrites() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = Store::init(tmp.path().to_path_buf()).unwrap();
+        let candidate = |title: &str, link: &str| Entry {
+            title: title.into(),
+            link: link.into(),
+            status: "Новый".into(),
+            price: "9 млн".into(),
+            ..Entry::default()
+        };
+        let original = s
+            .save(candidate(
+                "Оригинал",
+                "https://example.invalid/listing?id=1&region=moscow",
+            ))
+            .unwrap();
+        let mut same_id = candidate("Не заменять", "https://example.invalid/id-other");
+        same_id.id = original.id.clone();
+        let list = vec![
+            candidate(
+                "UTM",
+                "https://example.invalid/listing?id=1&region=moscow&utm_source=test",
+            ),
+            same_id,
+            candidate(
+                "Другой",
+                "https://example.invalid/listing?id=2&region=moscow",
+            ),
+            candidate(
+                "Дубль пакета",
+                "https://example.invalid/listing?id=2&region=moscow&utm_medium=cpc",
+            ),
+            candidate(
+                "Разный регион",
+                "https://example.invalid/listing?id=1&region=tula",
+            ),
+            candidate("SPA 1", "https://example.invalid/#/property/7"),
+            candidate("SPA 2", "https://example.invalid/#/property/8"),
+        ];
+        assert_eq!(s.bulk_save(list).unwrap(), (4, 3));
+        assert_eq!(s.list(&Filters::default()).unwrap().total, 5);
+        assert_eq!(s.detail(&original.id).unwrap(), original);
+        let before = s.list(&Filters::default()).unwrap().total;
+        assert!(
+            s.bulk_save(vec![
+                candidate("Валидный", "https://example.invalid/new"),
+                candidate("", "https://example.invalid/bad")
+            ])
+            .is_err()
+        );
+        assert_eq!(s.list(&Filters::default()).unwrap().total, before);
+        assert!(
+            s.list(&Filters {
+                query: "Валидный".into(),
+                ..Filters::default()
+            })
+            .unwrap()
+            .rows
+            .is_empty()
+        );
+    }
+    #[test]
+    fn preexisting_tracking_duplicates_are_preserved_and_editable() {
+        let tmp = tempfile::tempdir().unwrap();
+        {
+            let c = Connection::open(tmp.path().join(DB)).unwrap();
+            let old_schema = SCHEMA
+                .split("CREATE TABLE IF NOT EXISTS entry_extras")
+                .next()
+                .unwrap();
+            c.execute_batch(old_schema).unwrap();
+            c.execute("INSERT INTO meta(key,value) VALUES('migration_v3','complete'),('migration_v5','complete')",[]).unwrap();
+            for (id, utm) in [("first", "a"), ("second", "b")] {
+                let e = Entry {
+                    id: id.into(),
+                    title: id.into(),
+                    link: format!("https://example.invalid/listing?id=3&utm_source={utm}"),
+                    status: "Новый".into(),
+                    ..Entry::default()
+                };
+                put_core(&c, &e).unwrap();
+                c.execute(
+                    "UPDATE entries SET link_key=? WHERE id=?",
+                    params![e.link, e.id],
+                )
+                .unwrap();
+            }
+        }
+        let s = Store::init(tmp.path().to_path_buf()).unwrap();
+        assert_eq!(s.list(&Filters::default()).unwrap().total, 2);
+        let mut e = s.detail("first").unwrap();
+        e.notes = "Заметка".into();
+        assert_eq!(s.save(e).unwrap().notes, "Заметка");
+        assert_eq!(
+            s.bulk_save(vec![Entry {
+                title: "Новый дубль".into(),
+                link: "https://example.invalid/listing?id=3".into(),
+                status: "Новый".into(),
+                ..Entry::default()
+            }])
+            .unwrap(),
+            (0, 1)
+        );
+        assert_eq!(s.list(&Filters::default()).unwrap().total, 2);
+    }
     #[test]
     fn malformed_migration_keeps_original() {
         let t = tempfile::tempdir().unwrap();

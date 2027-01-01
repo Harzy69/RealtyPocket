@@ -1,5 +1,5 @@
 use serde::{Deserialize, Deserializer, Serialize};
-use std::fmt::Display;
+use std::{collections::HashSet, fmt::Display};
 use url::Url;
 pub type Rp<T> = Result<T, String>;
 pub fn err(e: impl Display) -> String {
@@ -27,6 +27,17 @@ pub struct Photo {
     pub kind: String,
     #[serde(deserialize_with = "nullable")]
     pub data: String,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "PascalCase")]
+pub struct CustomField {
+    #[serde(deserialize_with = "nullable")]
+    pub name: String,
+    #[serde(deserialize_with = "nullable")]
+    pub value: String,
+}
+fn nullable_vec<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Vec<T>, D::Error> {
+    Ok(Option::<Vec<T>>::deserialize(d)?.unwrap_or_default())
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default, rename_all = "PascalCase")]
@@ -59,6 +70,10 @@ pub struct Entry {
     pub updated: String,
     #[serde(deserialize_with = "photos")]
     pub photos: Vec<Photo>,
+    #[serde(deserialize_with = "nullable_vec")]
+    pub tags: Vec<String>,
+    #[serde(deserialize_with = "nullable_vec")]
+    pub custom_fields: Vec<CustomField>,
 }
 impl Entry {
     pub fn normalize_gallery(&mut self) {
@@ -76,6 +91,60 @@ impl Entry {
         }
         self.photo.clear();
     }
+    pub fn normalize_extras(&mut self) -> Rp<()> {
+        if self.tags.len() > 50 || self.custom_fields.len() > 30 {
+            return Err("Не более 50 меток и 30 дополнительных полей.".into());
+        }
+        let mut tags = HashSet::new();
+        let mut normalized = Vec::new();
+        for tag in &self.tags {
+            let tag = tag.trim();
+            if tag.is_empty() {
+                continue;
+            }
+            if tag.chars().count() > 80 || tag.chars().any(char::is_control) {
+                return Err("Метка должна содержать не более 80 символов.".into());
+            }
+            if tags.insert(tag.to_lowercase()) {
+                normalized.push(tag.to_owned());
+            }
+        }
+        self.tags = normalized;
+        let mut names = HashSet::new();
+        for field in &mut self.custom_fields {
+            field.name = field.name.trim().to_owned();
+            if field.name.is_empty()
+                || field.name.chars().count() > 100
+                || field.name.chars().any(char::is_control)
+                || !names.insert(field.name.to_lowercase())
+            {
+                return Err("У дополнительных полей должны быть разные непустые названия (до 100 символов).".into());
+            }
+            if field.value.chars().count() > 2000
+                || field
+                    .value
+                    .chars()
+                    .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+            {
+                return Err("Значение дополнительного поля — не более 2000 символов.".into());
+            }
+        }
+        // Keep serialized values small enough for a lossless XLSX cell.
+        if serde_json::to_string(&self.tags)
+            .map_err(err)?
+            .encode_utf16()
+            .count()
+            > 30_000
+            || serde_json::to_string(&self.custom_fields)
+                .map_err(err)?
+                .encode_utf16()
+                .count()
+                > 30_000
+        {
+            return Err("Слишком много данных в метках или дополнительных полях.".into());
+        }
+        Ok(())
+    }
     pub fn search_key(&self) -> String {
         [
             &self.title,
@@ -89,13 +158,15 @@ impl Entry {
             &self.description,
         ]
         .into_iter()
+        .chain(self.tags.iter())
+        .chain(self.custom_fields.iter().flat_map(|f| [&f.name, &f.value]))
         .map(|s| s.as_str())
         .collect::<Vec<_>>()
         .join(" ")
         .to_lowercase()
     }
 }
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct Filters {
     pub query: String,
@@ -108,6 +179,9 @@ pub struct Filters {
     pub complex: String,
     pub address: String,
     pub collection_id: String,
+    pub tag: String,
+    pub custom_name: String,
+    pub custom_value: String,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -125,6 +199,10 @@ pub struct Summary {
     pub photo_count: u32,
     pub price_num: Option<f64>,
     pub area_num: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_fields: Vec<CustomField>,
 }
 #[derive(Debug, Serialize)]
 pub struct Catalog {
@@ -139,6 +217,12 @@ pub struct Collection {
     pub id: String,
     pub name: String,
     pub count: usize,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SavedSearch {
+    pub id: String,
+    pub name: String,
+    pub filters: Filters,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -163,13 +247,7 @@ pub fn checked_url(s: &str) -> Rp<Url> {
     Ok(u)
 }
 pub fn key(s: &str) -> String {
-    checked_url(s)
-        .ok()
-        .map(|mut u| {
-            u.set_fragment(None);
-            u.to_string().trim_end_matches('/').to_owned()
-        })
-        .unwrap_or_default()
+    crate::duplicate::canonical_link(s)
 }
 /// Parse a single known RUB amount; ranges, foreign currencies, unknown and
 /// estimated values cannot be treated as an exact price.
@@ -321,6 +399,7 @@ pub fn validate(e: &mut Entry) -> Rp<()> {
         return Err("Выберите статус объекта.".into());
     }
     e.normalize_gallery();
+    e.normalize_extras()?;
     if e.photos.len() > 12 {
         return Err("Не более 12 фотографий и планировок.".into());
     }
@@ -337,6 +416,30 @@ pub fn validate(e: &mut Entry) -> Rp<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn extra_models_default_and_validate() {
+        let mut old: Entry =
+            serde_json::from_str(r#"{"Title":"Старая карточка","Tags":null,"CustomFields":null}"#)
+                .unwrap();
+        assert!(old.tags.is_empty());
+        assert!(old.custom_fields.is_empty());
+        old.tags = vec!["  Центр ".into(), "центр".into(), "Тихо".into(), " ".into()];
+        old.custom_fields = vec![CustomField {
+            name: " Этаж ".into(),
+            value: "Десятый".into(),
+        }];
+        old.normalize_extras().unwrap();
+        assert_eq!(old.tags, vec!["Центр", "Тихо"]);
+        assert_eq!(old.custom_fields[0].name, "Этаж");
+        assert!(old.search_key().contains("центр"));
+        assert!(old.search_key().contains("этаж"));
+        assert!(old.search_key().contains("десятый"));
+        old.custom_fields.push(CustomField {
+            name: "ЭТАЖ".into(),
+            value: "Другой".into(),
+        });
+        assert!(old.normalize_extras().is_err());
+    }
     #[test]
     fn numbers_urls() {
         assert_eq!(number("9 800 000 ₽", true), Some(9_800_000.0));
@@ -365,7 +468,7 @@ mod tests {
         ] {
             assert_eq!(number(raw, true), None, "{raw}");
         }
-        assert_eq!(key("https://example.com/a/#x"), "https://example.com/a");
+        assert_eq!(key("https://example.com/a/#x"), "https://example.com/a/#x");
         assert!(key("file:///C:/test").is_empty())
     }
 }
