@@ -5,6 +5,7 @@ mod duplicate;
 mod finance;
 mod importer;
 mod model;
+mod pdf_export;
 mod store;
 use model::*;
 use std::{
@@ -76,6 +77,102 @@ fn remove_from_collection(s: State<'_, AppState>, id: String, entry_ids: Vec<Str
         return Err("Выберите от 1 до 100 000 объектов.".into());
     }
     s.store()?.remove_from_collection(&id, &entry_ids)
+}
+#[tauri::command]
+fn collection_profile(s: State<'_, AppState>, id: String) -> Rp<CollectionProfile> {
+    s.store()?.collection_profile(&id)
+}
+#[tauri::command]
+fn update_collection_profile(
+    s: State<'_, AppState>,
+    id: String,
+    profile: CollectionProfile,
+) -> Rp<CollectionProfile> {
+    s.store()?.update_collection_profile(&id, profile)
+}
+#[tauri::command]
+async fn match_collection(s: State<'_, AppState>, id: String) -> Rp<Catalog> {
+    let store = s.store()?;
+    work(move || store.match_collection(&id)).await
+}
+#[tauri::command]
+async fn pick_pdf_logo() -> Rp<Option<String>> {
+    work(move || {
+        Ok(rfd::FileDialog::new()
+            .set_title("Выберите логотип для PDF")
+            .add_filter("Изображения", &["png", "jpg", "jpeg"])
+            .pick_file()
+            .map(|p| p.to_string_lossy().into_owned()))
+    })
+    .await
+}
+#[tauri::command]
+async fn export_collection_pdf(
+    s: State<'_, AppState>,
+    id: String,
+    ids: Vec<String>,
+    options: pdf_export::PdfOptions,
+) -> Rp<Option<pdf_export::PdfReport>> {
+    let store = s.store()?;
+    work(move || {
+        let entries = store.collection_entries(&id, &ids)?;
+        if entries.is_empty() {
+            return Err("В подборке нет объектов.".into());
+        }
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Сохранить презентацию PDF")
+            .set_file_name("RealtyPocket-selection.pdf")
+            .add_filter("PDF", &["pdf"])
+            .save_file()
+        else {
+            return Ok(None);
+        };
+        pdf_export::write(&path, &entries, &options).map(Some)
+    })
+    .await
+}
+#[tauri::command]
+async fn export_collection_excel(s: State<'_, AppState>, id: String) -> Rp<Option<usize>> {
+    let store = s.store()?;
+    work(move || {
+        let ids = store
+            .list(&Filters {
+                collection_id: id,
+                ..Filters::default()
+            })?
+            .rows
+            .into_iter()
+            .map(|x| x.id)
+            .collect::<Vec<_>>();
+        if ids.is_empty() {
+            return Err("В подборке нет объектов.".into());
+        }
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Сохранить подборку в Excel")
+            .set_file_name("RealtyPocket-selection.xlsx")
+            .add_filter("Excel", &["xlsx"])
+            .save_file()
+        else {
+            return Ok(None);
+        };
+        store.export(&ids, &path).map(Some)
+    })
+    .await
+}
+#[tauri::command]
+fn test_collection_pdf(
+    s: State<'_, AppState>,
+    id: String,
+    ids: Vec<String>,
+    options: pdf_export::PdfOptions,
+) -> Rp<pdf_export::PdfReport> {
+    let d = s
+        .test_report
+        .as_ref()
+        .and_then(|p| p.parent())
+        .ok_or("Тестовый режим не активирован.")?;
+    let entries = s.store()?.collection_entries(&id, &ids)?;
+    pdf_export::write(&d.join("gui-collection.pdf"), &entries, &options)
 }
 #[tauri::command]
 fn list_tags(s: State<'_, AppState>) -> Rp<Vec<String>> {
@@ -546,6 +643,13 @@ fn main() {
             add_to_collection,
             remove_from_collection,
             list_tags,
+            collection_profile,
+            update_collection_profile,
+            match_collection,
+            pick_pdf_logo,
+            export_collection_pdf,
+            export_collection_excel,
+            test_collection_pdf,
             list_saved_searches,
             create_saved_search,
             rename_saved_search,

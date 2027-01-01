@@ -12,7 +12,7 @@ use uuid::Uuid;
 const DB_NAME: &str = "catalog-v4.sqlite3";
 const AUTO_PREFIX: &str = "realtypocket-auto-";
 const MANUAL_PREFIX: &str = "realtypocket-manual-";
-const MIGRATION_VERSION: u32 = 7;
+const MIGRATION_VERSION: u32 = 8;
 
 fn pre_prefix(version: u32) -> String {
     format!("realtypocket-pre-v{version}-")
@@ -394,7 +394,7 @@ mod tests {
             old_pre.push(copy);
         }
         assert!(old_pre.contains(&latest(&db).unwrap().unwrap()));
-        // Previous-version completion must not suppress the v7 safety copy.
+        // Previous-version completion must not suppress the current safety copy.
         let pre = pre_migration(dir.path()).unwrap().unwrap();
         assert!(
             pre.file_name()

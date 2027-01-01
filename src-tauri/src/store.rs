@@ -36,7 +36,8 @@ CREATE TABLE IF NOT EXISTS saved_searches(id TEXT PRIMARY KEY,name TEXT NOT NULL
 CREATE TABLE IF NOT EXISTS entry_location(entry_id TEXT PRIMARY KEY NOT NULL REFERENCES entries(id) ON DELETE CASCADE,latitude REAL,longitude REAL,availability TEXT NOT NULL CHECK(availability IN ('unknown','available','unavailable','reserved')),checked_at TEXT NOT NULL,reminder_at TEXT NOT NULL,CHECK((latitude IS NULL AND longitude IS NULL) OR (latitude IS NOT NULL AND longitude IS NOT NULL AND latitude BETWEEN -90 AND 90 AND longitude BETWEEN -180 AND 180)));
 CREATE INDEX IF NOT EXISTS idx_entry_location_reminder ON entry_location(reminder_at);
 CREATE INDEX IF NOT EXISTS idx_entry_location_availability ON entry_location(availability);
-CREATE TABLE IF NOT EXISTS entry_checks(entry_id TEXT NOT NULL REFERENCES entries(id) ON DELETE CASCADE,seq INTEGER NOT NULL,checked_at TEXT NOT NULL,availability TEXT NOT NULL CHECK(availability IN ('unknown','available','unavailable','reserved')),PRIMARY KEY(entry_id,seq));";
+CREATE TABLE IF NOT EXISTS entry_checks(entry_id TEXT NOT NULL REFERENCES entries(id) ON DELETE CASCADE,seq INTEGER NOT NULL,checked_at TEXT NOT NULL,availability TEXT NOT NULL CHECK(availability IN ('unknown','available','unavailable','reserved')),PRIMARY KEY(entry_id,seq));
+CREATE TABLE IF NOT EXISTS collection_profiles(collection_id TEXT PRIMARY KEY NOT NULL REFERENCES collections(id) ON DELETE CASCADE,profile_json TEXT NOT NULL);";
 fn from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Entry> {
     Ok(Entry {
         id: r.get(0)?,
@@ -304,6 +305,36 @@ fn saved_searches(c: &Connection) -> Rp<Vec<SavedSearch>> {
         .map_err(err)?;
     rows.collect::<Result<Vec<_>, _>>().map_err(err)
 }
+fn read_collection_profile(c: &Connection, id: &str) -> Rp<CollectionProfile> {
+    let json: Option<String> = c
+        .query_row(
+            "SELECT profile_json FROM collection_profiles WHERE collection_id=?",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(err)?;
+    if let Some(json) = json {
+        let mut profile: CollectionProfile = serde_json::from_str(&json).map_err(err)?;
+        profile.normalize()?;
+        Ok(profile)
+    } else {
+        Ok(CollectionProfile::default())
+    }
+}
+fn write_collection_profile(c: &Connection, id: &str, profile: &CollectionProfile) -> Rp<()> {
+    if *profile == CollectionProfile::default() {
+        c.execute(
+            "DELETE FROM collection_profiles WHERE collection_id=?",
+            [id],
+        )
+        .map_err(err)?;
+    } else {
+        let json = serde_json::to_string(profile).map_err(err)?;
+        c.execute("INSERT INTO collection_profiles(collection_id,profile_json) VALUES(?,?) ON CONFLICT(collection_id) DO UPDATE SET profile_json=excluded.profile_json",params![id,json]).map_err(err)?;
+    }
+    Ok(())
+}
 fn check_collection(c: &Connection, id: &str) -> Rp<()> {
     let exists: bool = c
         .query_row(
@@ -375,6 +406,8 @@ struct BackupCollection {
     id: String,
     name: String,
     entry_ids: Vec<String>,
+    #[serde(default)]
+    profile: CollectionProfile,
 }
 #[derive(serde::Serialize, serde::Deserialize)]
 struct BackupHistory {
@@ -424,7 +457,7 @@ fn read_backup(path: &Path) -> Rp<BackupDocument> {
         |e| format!("Не удалось прочитать резервную копию: {e}. Исходный файл сохранён.");
     let mut doc = if first == Some(b'[') {
         BackupDocument {
-            version: 7,
+            version: 8,
             entries: serde_json::from_reader(r).map_err(parse_err)?,
             collections: vec![],
             price_history: vec![],
@@ -433,7 +466,7 @@ fn read_backup(path: &Path) -> Rp<BackupDocument> {
         }
     } else {
         let doc: BackupDocument = serde_json::from_reader(r).map_err(parse_err)?;
-        if !matches!(doc.version, 5 | 6 | 7) {
+        if !matches!(doc.version, 5 | 6 | 7 | 8) {
             return Err("Неподдерживаемая версия резервной копии.".into());
         }
         doc
@@ -455,7 +488,8 @@ fn read_backup(path: &Path) -> Rp<BackupDocument> {
     }
     let mut folders = HashSet::new();
     let mut names = HashSet::new();
-    for folder in &doc.collections {
+    for folder in &mut doc.collections {
+        folder.profile.normalize()?;
         let (_, name_key) = collection_name(&folder.name)?;
         if folder.id.is_empty()
             || !folders.insert(folder.id.clone())
@@ -627,6 +661,7 @@ impl Store {
         }
         // Additive tables created above: no legacy rows are rewritten.
         t.execute("INSERT INTO meta(key,value) VALUES('migration_v7','complete') ON CONFLICT(key) DO UPDATE SET value=excluded.value",[]).map_err(err)?;
+        t.execute("INSERT INTO meta(key,value) VALUES('migration_v8','complete') ON CONFLICT(key) DO UPDATE SET value=excluded.value",[]).map_err(err)?;
         t.commit().map_err(err)?;
         Ok(s)
     }
@@ -962,6 +997,88 @@ impl Store {
             .map_err(err)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(err)
     }
+    pub fn collection_profile(&self, id: &str) -> Rp<CollectionProfile> {
+        let c = self.connect()?;
+        check_collection(&c, id)?;
+        read_collection_profile(&c, id)
+    }
+    pub fn update_collection_profile(
+        &self,
+        id: &str,
+        mut profile: CollectionProfile,
+    ) -> Rp<CollectionProfile> {
+        profile.normalize()?;
+        let mut c = self.connect()?;
+        let t = c
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(err)?;
+        check_collection(&t, id)?;
+        write_collection_profile(&t, id, &profile)?;
+        t.commit().map_err(err)?;
+        Ok(profile)
+    }
+    pub fn match_collection(&self, id: &str) -> Rp<Catalog> {
+        // Searches the complete catalog and never changes collection membership.
+        self.list(&self.collection_profile(id)?.filters())
+    }
+    pub fn collection_entries(&self, id: &str, ids: &[String]) -> Rp<Vec<Entry>> {
+        const MAX_OBJECTS: usize = 20;
+        const MAX_PHOTO_BYTES: u64 = 128 * 1024 * 1024;
+        let mut c = self.connect()?;
+        let t = c
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(err)?;
+        check_collection(&t, id)?;
+        let selected = if ids.is_empty() {
+            let mut st=t.prepare("SELECT entries.id FROM collection_members JOIN entries ON entries.id=collection_members.entry_id WHERE collection_id=? ORDER BY entries.updated DESC,entries.id LIMIT ?").map_err(err)?;
+            let rows = st
+                .query_map(params![id, MAX_OBJECTS as i64 + 1], |r| {
+                    r.get::<_, String>(0)
+                })
+                .map_err(err)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(err)?
+        } else {
+            // Preserve explicit selection order, without repeating objects.
+            let mut seen = HashSet::new();
+            let mut selected = Vec::new();
+            for entry_id in ids {
+                if seen.insert(entry_id.as_str()) {
+                    selected.push(entry_id.clone());
+                    if selected.len() > MAX_OBJECTS {
+                        break;
+                    }
+                }
+            }
+            selected
+        };
+        if selected.len() > MAX_OBJECTS {
+            return Err("Для PDF выберите не более 20 объектов одной подборки.".into());
+        }
+        let mut photo_bytes = 0u64;
+        for entry in &selected {
+            let belongs:bool=t.query_row("SELECT EXISTS(SELECT 1 FROM collection_members WHERE collection_id=? AND entry_id=?)",params![id,entry],|r|r.get(0)).map_err(err)?;
+            if !belongs {
+                return Err("В выбранных объектах есть запись вне этой подборки.".into());
+            }
+            // Check the whole snapshot before materializing any large galleries.
+            let size:i64=t.query_row("SELECT COALESCE(SUM(length(CAST(data AS BLOB))),0) FROM photos WHERE entry_id=?",[entry],|r|r.get(0)).map_err(err)?;
+            let size = u64::try_from(size).map_err(err)?;
+            photo_bytes = photo_bytes
+                .checked_add(size)
+                .ok_or("Слишком большой объём изображений.")?;
+            if photo_bytes > MAX_PHOTO_BYTES {
+                return Err(
+                    "Изображения для PDF превышают 128 МиБ. Выберите меньше объектов.".into(),
+                );
+            }
+        }
+        let mut entries = Vec::with_capacity(selected.len());
+        for entry in selected {
+            entries.push(detail_on(&t, &entry)?);
+        }
+        t.commit().map_err(err)?;
+        Ok(entries)
+    }
     pub fn create_collection(&self, name: &str) -> Rp<Collection> {
         let (name, name_key) = collection_name(name)?;
         let id = uuid::Uuid::new_v4().to_string();
@@ -1224,12 +1341,14 @@ impl Store {
                         id: r.get(0)?,
                         name: r.get(1)?,
                         entry_ids: vec![],
+                        profile: CollectionProfile::default(),
                     })
                 })
                 .map_err(err)?;
             rows.collect::<Result<Vec<_>, _>>().map_err(err)?
         };
         for folder in &mut collections {
+            folder.profile = read_collection_profile(&t, &folder.id)?;
             let mut st = t.prepare("SELECT entry_id FROM collection_members WHERE collection_id=? ORDER BY entry_id").map_err(err)?;
             let rows = st.query_map([&folder.id], |r| r.get(0)).map_err(err)?;
             folder.entry_ids = rows.collect::<Result<Vec<String>, _>>().map_err(err)?;
@@ -1238,7 +1357,7 @@ impl Store {
         t.commit().map_err(err)?;
         let count = entries.len();
         let doc = BackupDocument {
-            version: 7,
+            version: 8,
             entries,
             collections,
             price_history,
@@ -1342,8 +1461,10 @@ impl Store {
                 {
                     continue;
                 }
+                write_collection_profile(&t, &f.id, &f.profile)?;
                 true
             } else {
+                // A merge must not overwrite current private client criteria.
                 false
             };
             for entry in f.entry_ids {
@@ -2260,6 +2381,218 @@ mod tests {
         assert!(s.detail("unknown-date").unwrap().checked_at.is_empty());
         assert!(s.check_history("unknown-date").unwrap().is_empty());
         assert_eq!(s.detail("unknown-date").unwrap().availability, "reserved");
+    }
+    #[test]
+    fn v7_collection_migration_profile_matching_and_snapshot_bounds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join(DB);
+        {
+            let c = Connection::open(&db_path).unwrap();
+            let old_schema = SCHEMA
+                .split("CREATE TABLE IF NOT EXISTS collection_profiles")
+                .next()
+                .unwrap();
+            c.execute_batch(old_schema).unwrap();
+            c.execute("INSERT INTO meta(key,value) VALUES('migration_v3','complete'),('migration_v5','complete'),('migration_v6','complete'),('migration_v7','complete')",[]).unwrap();
+            let mut original = demo();
+            original.normalize_gallery();
+            put_core(&c, &original).unwrap();
+            observe_price(&c, &original.id, &original.price, &original.updated).unwrap();
+            c.execute("INSERT INTO collections(id,name,name_key) VALUES('folder-v7','Старая подборка','старая подборка')",[]).unwrap();
+            c.execute("INSERT INTO collection_members(collection_id,entry_id) VALUES('folder-v7','legacy-1')",[]).unwrap();
+        }
+        let s = Store::init(tmp.path().to_path_buf()).unwrap();
+        assert_eq!(s.path(), db_path);
+        assert_eq!(
+            s.collection_profile("folder-v7").unwrap(),
+            CollectionProfile::default()
+        );
+        assert_eq!(
+            s.collection_entries("folder-v7", &[]).unwrap()[0].photos[0].data,
+            "legacy-image"
+        );
+        let candidate = |title: &str, price: &str, area: &str, rooms: &str, notes: &str| Entry {
+            title: title.into(),
+            price: price.into(),
+            area: area.into(),
+            rooms: rooms.into(),
+            notes: notes.into(),
+            status: "Новый".into(),
+            ..Entry::default()
+        };
+        let a = s
+            .save(candidate("Квартира A", "8,9 млн", "41", "1", "Метро парк"))
+            .unwrap();
+        let _b = s
+            .save(candidate("Квартира B", "15 млн", "41", "1", "Метро парк"))
+            .unwrap();
+        let _c = s
+            .save(candidate("Квартира C", "8,8 млн", "41", "1", "Шоссе"))
+            .unwrap();
+        let _d = s
+            .save(candidate("Квартира D", "8,7 млн", "90", "1", "Метро парк"))
+            .unwrap();
+        let profile = CollectionProfile {
+            budget_min: "8 млн".into(),
+            budget_max: "10 млн".into(),
+            area_min: "35 м²".into(),
+            area_max: "50".into(),
+            rooms: "1".into(),
+            requirements: "ПАРК метро".into(),
+            client_label: "Клиент A".into(),
+            note: "Только для себя".into(),
+        };
+        let saved = s
+            .update_collection_profile("folder-v7", profile.clone())
+            .unwrap();
+        assert_eq!(saved, profile);
+        let rows = s.match_collection("folder-v7").unwrap().rows;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, a.id);
+        // Matching doesn't add, delete or move records in the collection.
+        assert_eq!(s.list_collections().unwrap()[0].count, 1);
+        assert_eq!(
+            s.collection_entries("folder-v7", &[]).unwrap()[0].id,
+            "legacy-1"
+        );
+        assert!(s.collection_entries("folder-v7", &[a.id.clone()]).is_err());
+        let a2 = s
+            .save(candidate("Квартира A2", "9 млн", "36", "1", "Метро парк"))
+            .unwrap();
+        assert_eq!(s.match_collection("folder-v7").unwrap().rows.len(), 2);
+        s.add_to_collection("folder-v7", &[a.id.clone(), a2.id.clone()])
+            .unwrap();
+        let selected = s
+            .collection_entries("folder-v7", &[a2.id.clone(), a.id.clone(), a.id.clone()])
+            .unwrap();
+        assert_eq!(selected.len(), 2);
+        assert_eq!(selected[0].id, a2.id);
+        assert_eq!(selected[1].id, a.id);
+        assert!(
+            s.update_collection_profile("missing", profile.clone())
+                .is_err()
+        );
+        let mut invalid = profile.clone();
+        invalid.budget_min = "20 млн".into();
+        assert!(s.update_collection_profile("folder-v7", invalid).is_err());
+        assert_eq!(s.collection_profile("folder-v7").unwrap(), profile);
+        s.rename_collection("folder-v7", "Новое название").unwrap();
+        let reopen = Store::init(tmp.path().to_path_buf()).unwrap();
+        assert_eq!(reopen.collection_profile("folder-v7").unwrap(), profile);
+        assert_eq!(
+            reopen.collection_entries("folder-v7", &[]).unwrap().len(),
+            3
+        );
+        reopen.delete_collection("folder-v7").unwrap();
+        assert!(reopen.collection_profile("folder-v7").is_err());
+        assert_eq!(reopen.detail(&a.id).unwrap(), a);
+        let c = reopen.connect().unwrap();
+        let profiles: i64 = c
+            .query_row("SELECT count(*) FROM collection_profiles", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(profiles, 0);
+    }
+
+    #[test]
+    fn profile_v8_backup_roundtrip_merge_and_old_version_compatibility() {
+        let src = tempfile::tempdir().unwrap();
+        let s = Store::init(src.path().to_path_buf()).unwrap();
+        let a = s
+            .save(Entry {
+                title: "Объект".into(),
+                status: "Новый".into(),
+                ..Entry::default()
+            })
+            .unwrap();
+        let f = s.create_collection("Покупатель").unwrap();
+        s.add_to_collection(&f.id, &[a.id.clone()]).unwrap();
+        let profile = CollectionProfile {
+            client_label: "Клиент".into(),
+            note: "Личная заметка".into(),
+            budget_max: "12 млн".into(),
+            requirements: "метро".into(),
+            ..CollectionProfile::default()
+        };
+        s.update_collection_profile(&f.id, profile.clone()).unwrap();
+        let path = src.path().join("v8.json");
+        s.backup(&path).unwrap();
+        let doc = read_backup(&path).unwrap();
+        assert_eq!(doc.version, 8);
+        assert_eq!(doc.collections[0].profile, profile);
+        let dst = tempfile::tempdir().unwrap();
+        let out = Store::init(dst.path().to_path_buf()).unwrap();
+        assert_eq!(out.restore(&path).unwrap(), (1, 0));
+        assert_eq!(out.collection_profile(&f.id).unwrap(), profile);
+        assert_eq!(out.collection_entries(&f.id, &[]).unwrap()[0].id, a.id);
+        let edited = CollectionProfile {
+            note: "Актуальная заметка".into(),
+            ..CollectionProfile::default()
+        };
+        out.update_collection_profile(&f.id, edited.clone())
+            .unwrap();
+        assert_eq!(out.restore(&path).unwrap(), (0, 1));
+        assert_eq!(out.collection_profile(&f.id).unwrap(), edited);
+        out.update_collection_profile(&f.id, CollectionProfile::default())
+            .unwrap();
+        out.restore(&path).unwrap();
+        assert_eq!(
+            out.collection_profile(&f.id).unwrap(),
+            CollectionProfile::default()
+        );
+        let legacy_path = src.path().join("v7-profile-absent.json");
+        let old_doc = serde_json::json!({"version":7,"entries":[{"Id":"legacy","Title":"Прежняя запись","Status":"Новый"}],"collections":[{"id":"old-folder","name":"Прежняя подборка","entry_ids":["legacy"]}],"price_history":[],"saved_searches":[],"check_history":[]});
+        fs::write(&legacy_path, serde_json::to_vec(&old_doc).unwrap()).unwrap();
+        assert_eq!(out.restore(&legacy_path).unwrap(), (1, 0));
+        assert_eq!(
+            out.collection_profile("old-folder").unwrap(),
+            CollectionProfile::default()
+        );
+        assert_eq!(
+            out.collection_entries("old-folder", &[]).unwrap()[0].id,
+            "legacy"
+        );
+    }
+
+    #[test]
+    fn collection_pdf_snapshot_rejects_over_limit_and_foreign_objects() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = Store::init(tmp.path().to_path_buf()).unwrap();
+        let f = s.create_collection("Большая").unwrap();
+        let mut ids = Vec::new();
+        for i in 0..21 {
+            ids.push(
+                s.save(Entry {
+                    title: format!("Объект {i}"),
+                    status: "Новый".into(),
+                    ..Entry::default()
+                })
+                .unwrap()
+                .id,
+            );
+        }
+        s.add_to_collection(&f.id, &ids).unwrap();
+        let error = s.collection_entries(&f.id, &[]).unwrap_err();
+        assert!(error.contains("20"));
+        assert_eq!(s.collection_entries(&f.id, &ids[..20]).unwrap().len(), 20);
+        assert!(
+            s.collection_entries(&f.id, &ids)
+                .unwrap_err()
+                .contains("20")
+        );
+        assert!(s.collection_entries(&f.id, &["missing".into()]).is_err());
+        // SQLite zeroblob allocates test pages without materializing/decoding a
+        // massive photo. The snapshot must reject by size before detail_on.
+        let c = s.connect().unwrap();
+        c.execute(
+            "INSERT INTO photos(entry_id,seq,kind,data) VALUES(?,0,'Фото',zeroblob(?))",
+            params![ids[0], 128 * 1024 * 1024 + 1],
+        )
+        .unwrap();
+        assert!(
+            s.collection_entries(&f.id, &[ids[0].clone()])
+                .unwrap_err()
+                .contains("128")
+        );
     }
     #[test]
     fn malformed_migration_keeps_original() {

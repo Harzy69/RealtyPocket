@@ -244,6 +244,115 @@ pub struct Collection {
     pub name: String,
     pub count: usize,
 }
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct CollectionProfile {
+    #[serde(deserialize_with = "nullable")]
+    pub budget_min: String,
+    #[serde(deserialize_with = "nullable")]
+    pub budget_max: String,
+    #[serde(deserialize_with = "nullable")]
+    pub area_min: String,
+    #[serde(deserialize_with = "nullable")]
+    pub area_max: String,
+    #[serde(deserialize_with = "nullable")]
+    pub rooms: String,
+    #[serde(deserialize_with = "nullable")]
+    pub requirements: String,
+    #[serde(deserialize_with = "nullable")]
+    pub client_label: String,
+    #[serde(deserialize_with = "nullable")]
+    pub note: String,
+}
+impl CollectionProfile {
+    pub fn normalize(&mut self) -> Rp<()> {
+        for (text, max, multiline) in [
+            (&mut self.budget_min, 80, false),
+            (&mut self.budget_max, 80, false),
+            (&mut self.area_min, 80, false),
+            (&mut self.area_max, 80, false),
+            (&mut self.rooms, 16, false),
+            (&mut self.requirements, 1000, true),
+            (&mut self.client_label, 120, false),
+            (&mut self.note, 4000, true),
+        ] {
+            *text = text.trim().to_owned();
+            if text.chars().count() > max
+                || text
+                    .chars()
+                    .any(|c| c.is_control() && !(multiline && matches!(c, '\n' | '\r' | '\t')))
+            {
+                return Err(
+                    "Одно из полей профиля слишком длинное или содержит недопустимые символы."
+                        .into(),
+                );
+            }
+        }
+        let bound = |s: &str, price: bool| -> Rp<Option<f64>> {
+            if s.is_empty() {
+                return Ok(None);
+            }
+            let value = if s == "0" {
+                Some(0.0)
+            } else if price {
+                number(s, true)
+            } else {
+                area_number(s)
+            };
+            value.map(Some).ok_or(
+                if price {
+                    "Укажите корректные границы бюджета в рублях."
+                } else {
+                    "Укажите корректные границы площади в м²."
+                }
+                .into(),
+            )
+        };
+        for (min, max, price) in [
+            (&self.budget_min, &self.budget_max, true),
+            (&self.area_min, &self.area_max, false),
+        ] {
+            if let (Some(a), Some(b)) = (bound(min, price)?, bound(max, price)?) {
+                if a > b {
+                    return Err(if price {
+                        "Минимальный бюджет больше максимального."
+                    } else {
+                        "Минимальная площадь больше максимальной."
+                    }
+                    .into());
+                }
+            }
+        }
+        if !matches!(self.rooms.as_str(), "" | "Все" | "Студия" | "5+")
+            && !self
+                .rooms
+                .parse::<u8>()
+                .is_ok_and(|v| (1..=20).contains(&v))
+        {
+            return Err("Выберите корректное количество комнат.".into());
+        }
+        if self.rooms == "Все" {
+            self.rooms.clear();
+        } else if let Ok(rooms) = self.rooms.parse::<u8>() {
+            self.rooms = rooms.to_string();
+        }
+        if self.requirements.split_whitespace().count() > 80 {
+            return Err("Не более 80 ключевых слов для подбора.".into());
+        }
+        Ok(())
+    }
+    pub fn filters(&self) -> Filters {
+        Filters {
+            query: self.requirements.clone(),
+            min_price: self.budget_min.clone(),
+            max_price: self.budget_max.clone(),
+            min_area: self.area_min.clone(),
+            max_area: self.area_max.clone(),
+            rooms: self.rooms.clone(),
+            ..Filters::default()
+        }
+    }
+}
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct SavedSearch {
     pub id: String,
@@ -638,6 +747,50 @@ mod tests {
         e.reminder_at = "2028-02-29".into();
         e.normalize_location().unwrap();
         assert_eq!(e.availability, "unknown");
+    }
+    #[test]
+    fn client_profile_validates_ranges_without_treating_notes_as_search() {
+        let mut p = CollectionProfile {
+            budget_min: " 8 млн ".into(),
+            budget_max: "10 000 000 ₽".into(),
+            area_min: "35".into(),
+            area_max: "50 м²".into(),
+            rooms: "1".into(),
+            requirements: " парк  метро ".into(),
+            client_label: " Клиент A ".into(),
+            note: "Свободный текст".into(),
+        };
+        p.normalize().unwrap();
+        assert_eq!(p.client_label, "Клиент A");
+        let f = p.filters();
+        assert_eq!(f.query, "парк  метро");
+        assert_eq!(f.min_price, "8 млн");
+        assert_eq!(f.max_area, "50 м²");
+        assert_eq!(f.rooms, "1");
+        let mut canonical = p.clone();
+        canonical.rooms = "+05".into();
+        canonical.normalize().unwrap();
+        assert_eq!(canonical.rooms, "5");
+        assert!(f.collection_id.is_empty());
+        assert!(!f.query.contains("Свободный"));
+        let mut invalid = p.clone();
+        invalid.budget_max = "7 млн".into();
+        assert!(invalid.normalize().is_err());
+        invalid = p.clone();
+        invalid.area_max = "34".into();
+        assert!(invalid.normalize().is_err());
+        invalid = p.clone();
+        invalid.budget_min = "10 USD".into();
+        assert!(invalid.normalize().is_err());
+        invalid = p.clone();
+        invalid.rooms = "1,5".into();
+        assert!(invalid.normalize().is_err());
+        invalid = p.clone();
+        invalid.requirements = (0..81).map(|_| "слово").collect::<Vec<_>>().join(" ");
+        assert!(invalid.normalize().is_err());
+        let mut default: CollectionProfile = serde_json::from_str("{}").unwrap();
+        default.normalize().unwrap();
+        assert_eq!(default, CollectionProfile::default());
     }
     #[test]
     fn numbers_urls() {
