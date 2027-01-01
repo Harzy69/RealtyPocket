@@ -1,6 +1,6 @@
 [package]
 name = "realtypocket"
-version = "6.0.0"
+version = "7.0.0"
 edition = "2024"
 description = "Local property catalog for real estate agents"
 license = "MIT"

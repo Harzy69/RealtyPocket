@@ -488,6 +488,12 @@ mod tests {
             area_num: area_number(&e.area),
             tags: vec![],
             custom_fields: vec![],
+            latitude: e.latitude,
+            longitude: e.longitude,
+            availability: e.availability.clone(),
+            checked_at: e.checked_at.clone(),
+            reminder_at: e.reminder_at.clone(),
+            distance_km: None,
         }
     }
 

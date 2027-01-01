@@ -1,0 +1,46 @@
+/* Local coordinate schematic, shares Workspace light/dark palette. */
+.rpgeo{display:flex;flex-direction:column;gap:8px;min-width:0;color:var(--ink,#17243a)}
+.rpgeo-toolbar,.rpgeo-controls,.rpgeo-legend{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.rpgeo-toolbar{justify-content:space-between}
+.rpgeo-heading{display:flex;flex-direction:column;gap:4px;min-width:0;flex:1}
+.rpgeo-heading b{font-size:15px}
+.rpgeo-heading small,.rpgeo-help,.rpgeo-summary{font-size:12px;color:var(--sub,#64748b);line-height:1.45}
+.rpgeo-controls{flex:none}
+.rpgeo-control{padding:6px 11px;min-height:32px}
+.rpgeo-stage{position:relative;min-width:0;overflow:hidden;border:1px solid var(--line,#e2e8f0);border-radius:11px;background:var(--bg,#f5f7fb)}
+.rpgeo-svg{display:block;width:100%;height:auto;max-height:54vh;min-height:220px;aspect-ratio:800/460;touch-action:none;user-select:none;cursor:crosshair;outline:none}
+.rpgeo-svg:focus-visible{outline:2px solid var(--accent,#2563eb);outline-offset:-3px}
+.rpgeo-svg.rpgeo-dragging,.rpgeo-svg.rpgeo-dragging .rpgeo-marker{cursor:grabbing}
+.rpgeo-map-bg{fill:var(--bg,#f5f7fb)}
+.rpgeo-grid{stroke:var(--line,#e2e8f0);stroke-width:1}
+.rpgeo-axis{stroke:var(--sub,#64748b);stroke-opacity:.55;stroke-width:1.2}
+.rpgeo-gridtext{fill:var(--sub,#64748b);font-size:11px;font-weight:600;paint-order:stroke;stroke:var(--bg,#f5f7fb);stroke-width:3px;stroke-linejoin:round}
+.rpgeo-radius{fill:var(--accent,#2563eb);fill-opacity:.09;stroke:var(--accent,#2563eb);stroke-width:2;stroke-dasharray:6 4;pointer-events:none}
+.rpgeo-center-outer{fill:var(--paper,#fff);fill-opacity:.68;stroke:var(--accent,#2563eb);stroke-width:2.4;pointer-events:none}
+.rpgeo-center-cross{stroke:var(--accent,#2563eb);stroke-width:2.4;stroke-linecap:round;fill:none;pointer-events:none}
+.rpgeo-center-label,.rpgeo-point-label{fill:var(--ink,#17243a);font-size:12px;paint-order:stroke;stroke:var(--bg,#f5f7fb);stroke-width:3.5px;stroke-linejoin:round;pointer-events:none}
+.rpgeo-center-label,.rpgeo-point-label-selected{font-weight:700;fill:var(--accent,#2563eb)}
+.rpgeo-decoration{pointer-events:none}
+.rpgeo-scale-bg{fill:var(--paper,#fff);stroke:var(--line,#e2e8f0);stroke-width:1;opacity:.92}
+.rpgeo-scale-line{stroke:var(--ink,#17243a);stroke-width:1.5;stroke-linecap:round}
+.rpgeo-compass{fill:var(--accent,#2563eb)}
+.rpgeo-marker{cursor:pointer;outline:none}
+.rpgeo-marker-hit{fill:transparent;stroke:none}
+.rpgeo-marker-dot{fill:var(--accent,#2563eb);stroke:var(--paper,#fff);stroke-width:1.6}
+.rpgeo-marker-outside .rpgeo-marker-dot{fill:var(--sub,#64748b);opacity:.85}
+.rpgeo-marker-selected .rpgeo-marker-dot,.rpgeo-marker:focus-visible .rpgeo-marker-dot{stroke:var(--ink,#17243a);stroke-width:2.8}
+.rpgeo-marker:hover .rpgeo-marker-dot{stroke:var(--ink,#17243a);stroke-width:2.2}
+.rpgeo-empty{position:absolute;inset:0;display:grid;place-items:center;padding:30px;text-align:center;color:var(--sub,#64748b);line-height:1.55;font-size:13px;background:var(--paper,#fff)}
+.rpgeo-empty[hidden]{display:none}
+.rpgeo-legend{gap:15px;color:var(--sub,#64748b);font-size:11px}
+.rpgeo-legend-item{display:flex;align-items:center;gap:7px;white-space:nowrap}
+.rpgeo-legend-item i{display:inline-block;width:11px;height:11px;border-radius:50%;flex:none;box-sizing:border-box}
+.rpgeo-key-point{background:var(--accent,#2563eb)}
+.rpgeo-key-center{border:2px solid var(--accent,#2563eb);background:var(--paper,#fff)}
+.rpgeo-key-radius{border:1.5px dashed var(--accent,#2563eb);background:var(--hover,#edf4ff)}
+.rpgeo-summary,.rpgeo-help{margin:0;overflow-wrap:anywhere}
+.rpgeo-summary{font-weight:600}
+@media(max-width:600px){.rpgeo-toolbar{align-items:flex-start}.rpgeo-heading{flex-basis:100%}.rpgeo-controls{flex-basis:100%}.rpgeo-svg{min-height:200px;max-height:48vh}}
+
+.rpgeo-count{font-size:12px;color:var(--sub,#64748b);line-height:1.45;margin:0;padding:5px 8px;border-radius:6px;background:var(--bg,#f5f7fb)}
+.rpgeo-count[hidden]{display:none}

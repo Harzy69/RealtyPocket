@@ -1,5 +1,8 @@
 //! Bulk import is a bounded, local preview only. Nothing here writes to the catalog.
-use crate::model::{CustomField, Entry, Rp, area_number, checked_url, err, key, number, validate};
+use crate::model::{
+    CustomField, Entry, Rp, area_number, checked_url, err, key, number, valid_checked_at,
+    valid_coords, valid_date, validate,
+};
 use calamine::{DataRef, Reader, SheetType, Xlsx};
 use serde::Serialize;
 use std::{
@@ -86,6 +89,11 @@ enum Field {
     Tags,
     TagsJson,
     CustomFields,
+    Latitude,
+    Longitude,
+    Availability,
+    CheckedAt,
+    ReminderAt,
 }
 
 fn alias(s: &str) -> Option<Field> {
@@ -222,6 +230,26 @@ fn alias(s: &str) -> Option<Field> {
         | "custom fields"
         | "customfields"
         | "customfieldsjson" => Field::CustomFields,
+        "широта" | "latitude" | "lat" => Field::Latitude,
+        "долгота" | "longitude" | "lon" | "lng" => Field::Longitude,
+        "доступность" | "статус доступности" | "availability" | "availability status" => {
+            Field::Availability
+        }
+        "дата проверки"
+        | "проверено"
+        | "последняя проверка"
+        | "checkedat"
+        | "checked at"
+        | "check date"
+        | "checked date"
+        | "last check"
+        | "last checked" => Field::CheckedAt,
+        "напоминание"
+        | "дата напоминания"
+        | "reminderat"
+        | "reminder at"
+        | "reminder date"
+        | "reminder" => Field::ReminderAt,
         _ => return None,
     })
 }
@@ -242,6 +270,11 @@ fn label(f: Field) -> &'static str {
         Field::Description => "Описание",
         Field::Tags | Field::TagsJson => "Метки",
         Field::CustomFields => "Доп. поля",
+        Field::Latitude => "Широта",
+        Field::Longitude => "Долгота",
+        Field::Availability => "Доступность",
+        Field::CheckedAt => "Дата проверки",
+        Field::ReminderAt => "Напоминание",
     }
 }
 
@@ -528,6 +561,23 @@ fn xlsx_rows(bytes: &[u8]) -> Rp<(Vec<Row>, Vec<String>)> {
                 DataRef::SharedString(s) => Cell::text(s)?,
                 DataRef::Int(n) => Cell::text(&n.to_string())?,
                 DataRef::Float(n) if n.is_finite() => Cell::text(&n.to_string())?,
+                DataRef::DateTimeIso(s) => Cell::text(&s)?,
+                DataRef::DateTime(d)
+                    if d.is_datetime() && (0.0..2_958_466.0).contains(&d.as_f64()) =>
+                {
+                    let (year, month, day, h, m, sec, ms) = d.to_ymd_hms_milli();
+                    let date = format!("{year:04}-{month:02}-{day:02}");
+                    if h != 0 || m != 0 || sec != 0 || ms != 0 {
+                        // Excel dates have no timezone; never mislabel a timestamp as UTC.
+                        Cell::problem(
+                            "дата Excel содержит время без часового пояса; укажите дату либо ISO-время с часовым поясом",
+                        )
+                    } else if valid_date(&date) {
+                        Cell::text(&date)?
+                    } else {
+                        Cell::problem("недопустимая дата Excel")
+                    }
+                }
                 _ => Cell::problem("тип значения не поддерживается"),
             }
         };
@@ -570,6 +620,81 @@ fn status(s: &str) -> Option<&'static str> {
         "архив" | "archive" | "archived" => "Архив",
         _ => return None,
     })
+}
+
+fn availability(s: &str) -> Option<&'static str> {
+    Some(match s.trim().to_lowercase().as_str() {
+        "" | "unknown" | "неизвестно" | "не проверено" | "не проверен" | "неизвестен" => {
+            "unknown"
+        }
+        "available"
+        | "доступен"
+        | "доступно"
+        | "доступна"
+        | "в наличии"
+        | "есть в наличии"
+        | "актуален"
+        | "актуально" => "available",
+        "unavailable"
+        | "недоступен"
+        | "недоступно"
+        | "недоступна"
+        | "нет в наличии"
+        | "снят"
+        | "снято"
+        | "продан"
+        | "продано"
+        | "sold" => "unavailable",
+        "reserved"
+        | "в брони"
+        | "забронирован"
+        | "забронировано"
+        | "бронь"
+        | "резерв"
+        | "в резерве" => "reserved",
+        _ => return None,
+    })
+}
+
+fn coordinates(lat: &str, lon: &str) -> Rp<(Option<f64>, Option<f64>)> {
+    if lat.is_empty() && lon.is_empty() {
+        return Ok((None, None));
+    }
+    let parse = |s: &str| s.trim().replace(',', ".").parse::<f64>().ok();
+    match (parse(lat), parse(lon)) {
+        (Some(lat), Some(lon)) if valid_coords(lat, lon) => Ok((Some(lat), Some(lon))),
+        _ => Err(
+            "Укажите обе корректные координаты: широта от -90 до 90, долгота от -180 до 180."
+                .into(),
+        ),
+    }
+}
+
+fn date_field(s: &str, checked: bool) -> Rp<String> {
+    let v = s.trim();
+    if v.is_empty() {
+        return Ok(String::new());
+    }
+    // ISO exported by the application is round-tripped exactly. The common
+    // unambiguous Russian DD.MM.YYYY also converts to ISO, without timezone guesses.
+    let mut iso = v.to_owned();
+    let b = v.as_bytes();
+    if b.len() == 10
+        && b[2] == b'.'
+        && b[5] == b'.'
+        && b.iter()
+            .enumerate()
+            .all(|(i, c)| i == 2 || i == 5 || c.is_ascii_digit())
+    {
+        iso = format!("{}-{}-{}", &v[6..10], &v[3..5], &v[0..2]);
+    }
+    if (checked && valid_checked_at(&iso)) || (!checked && valid_date(&iso)) {
+        Ok(iso)
+    } else if checked {
+        Err("Дата проверки: укажите ГГГГ-ММ-ДД или ISO-время с часовым поясом.".into())
+    } else {
+        Err("Напоминание: укажите корректную дату ГГГГ-ММ-ДД.".into())
+    }
 }
 
 fn measurement(raw: &str, numeric: &str, price: bool, warnings: &mut Vec<String>) -> String {
@@ -653,7 +778,19 @@ fn preview(mut raw: Vec<Row>, mut warnings: Vec<String>) -> Rp<Preview> {
         };
         for (&f, &i) in &fields {
             if let Some(problem) = r.cells.get(i).and_then(|x| x.problem) {
-                item.warnings.push(format!("{}: {problem}.", label(f)));
+                if matches!(
+                    f,
+                    Field::Latitude
+                        | Field::Longitude
+                        | Field::Availability
+                        | Field::CheckedAt
+                        | Field::ReminderAt
+                ) && problem != "формула пропущена"
+                {
+                    item.errors.push(format!("{}: {problem}.", label(f)));
+                } else {
+                    item.warnings.push(format!("{}: {problem}.", label(f)));
+                }
             }
         }
         if get(Field::Title).trim().is_empty() {
@@ -715,6 +852,25 @@ fn preview(mut raw: Vec<Row>, mut warnings: Vec<String>) -> Rp<Preview> {
                     .push("Доп. поля: ожидается JSON-массив объектов Name/Value.".into()),
             }
         }
+        let (latitude, longitude) = coordinates(get(Field::Latitude), get(Field::Longitude))
+            .unwrap_or_else(|e| {
+                item.errors.push(e);
+                (None, None)
+            });
+        let availability = availability(get(Field::Availability))
+            .unwrap_or_else(|| {
+                item.errors.push("Неизвестный статус доступности.".into());
+                "unknown"
+            })
+            .to_owned();
+        let checked_at = date_field(get(Field::CheckedAt), true).unwrap_or_else(|e| {
+            item.errors.push(e);
+            String::new()
+        });
+        let reminder_at = date_field(get(Field::ReminderAt), false).unwrap_or_else(|e| {
+            item.errors.push(e);
+            String::new()
+        });
         let mut e = Entry {
             title: get(Field::Title).to_owned(),
             complex: get(Field::Complex).to_owned(),
@@ -728,6 +884,11 @@ fn preview(mut raw: Vec<Row>, mut warnings: Vec<String>) -> Rp<Preview> {
             description: get(Field::Description).to_owned(),
             tags,
             custom_fields,
+            latitude,
+            longitude,
+            availability,
+            checked_at,
+            reminder_at,
             ..Entry::default()
         };
         if item.errors.is_empty() {
@@ -843,6 +1004,11 @@ mod tests {
             "Обновлено",
             "Метки (JSON)",
             "Доп. поля (JSON)",
+            "Широта",
+            "Долгота",
+            "Доступность",
+            "Дата проверки",
+            "Напоминание",
         ];
         for (i, h) in headings.iter().enumerate() {
             ws.write_string(0, i as u16, *h).unwrap();
@@ -856,6 +1022,14 @@ mod tests {
         ws.write_string(1, 10, "=текст").unwrap();
         ws.write_string(1, 14, r#"["Срочно","Просмотр"]"#).unwrap();
         ws.write_string(1, 15, r#"[{"Name":"Этаж","Value":"5"}]"#)
+            .unwrap();
+        ws.write_number(1, 16, 55.7558).unwrap();
+        ws.write_number(1, 17, 37.6173).unwrap();
+        ws.write_string(1, 18, "available").unwrap();
+        ws.write_string(1, 19, "2027-01-02T10:12:30+03:00").unwrap();
+        let date = rust_xlsxwriter::ExcelDateTime::from_ymd(2027, 1, 6).unwrap();
+        let format = rust_xlsxwriter::Format::new().set_num_format("yyyy-mm-dd");
+        ws.write_datetime_with_format(1, 20, &date, &format)
             .unwrap();
         ws.write_string(2, 0, "Второй объект").unwrap();
         ws.write_formula(2, 4, "=1000000+1").unwrap();
@@ -874,12 +1048,48 @@ mod tests {
         assert_eq!(e.notes, "=текст");
         assert_eq!(e.tags.len(), 2);
         assert_eq!(e.custom_fields[0].name, "Этаж");
+        assert_eq!(e.latitude, Some(55.7558));
+        assert_eq!(e.longitude, Some(37.6173));
+        assert_eq!(e.availability, "available");
+        assert_eq!(e.checked_at, "2027-01-02T10:12:30+03:00");
+        assert_eq!(e.reminder_at, "2027-01-06");
         assert!(e.photos.is_empty());
         let third = &v.rows[2];
         assert!(third.entry.as_ref().unwrap().price.is_empty());
         assert!(third.warnings.iter().any(|x| x.contains("формула")));
         assert!(third.warnings.iter().any(|x| x.contains("повтор")));
         assert!(v.warnings.iter().any(|x| x.contains("Остальные листы")));
+    }
+
+    #[test]
+    fn v7_csv_coordinates_availability_and_dates() {
+        let input = "Title;Latitude;Longitude;Availability;CheckedAt;ReminderAt\n\
+            Good;55,7558;37,6173;Бронь;31.12.2026;2027-01-05\n\
+            Missing;55;;available;;\n\
+            Outside;91;37;available;;\n\
+            BadStatus;55;37;maybe;;\n\
+            BadDate;55;37;unknown;2027-02-29;\n\
+            BadReminder;55;37;available;2027-01-02T10:12:30Z;2027-01-03T10:12:30Z\n\
+            Old;;;;;\n";
+        let (raw, warnings) = csv_rows(input.as_bytes()).unwrap();
+        let p = preview(raw, warnings).unwrap();
+        assert_eq!((p.total, p.valid, p.invalid), (7, 2, 5));
+        let e = p.rows[0].entry.as_ref().unwrap();
+        assert_eq!(e.latitude, Some(55.7558));
+        assert_eq!(e.longitude, Some(37.6173));
+        assert_eq!(e.availability, "reserved");
+        assert_eq!(e.checked_at, "2026-12-31");
+        assert_eq!(e.reminder_at, "2027-01-05");
+        assert!(p.rows[1].errors[0].contains("координаты"));
+        assert!(p.rows[2].errors[0].contains("координаты"));
+        assert!(p.rows[3].errors[0].contains("доступности"));
+        assert!(p.rows[4].errors[0].contains("Дата проверки"));
+        assert!(p.rows[5].errors[0].contains("Напоминание"));
+        assert!(p.rows[1..6].iter().all(|r| r.entry.is_none()));
+        let old = p.rows[6].entry.as_ref().unwrap();
+        assert_eq!((old.latitude, old.longitude), (None, None));
+        assert_eq!(old.availability, "unknown");
+        assert!(old.checked_at.is_empty() && old.reminder_at.is_empty());
     }
 
     #[test]

@@ -74,6 +74,14 @@ pub struct Entry {
     pub tags: Vec<String>,
     #[serde(deserialize_with = "nullable_vec")]
     pub custom_fields: Vec<CustomField>,
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
+    #[serde(deserialize_with = "nullable")]
+    pub availability: String,
+    #[serde(deserialize_with = "nullable")]
+    pub checked_at: String,
+    #[serde(deserialize_with = "nullable")]
+    pub reminder_at: String,
 }
 impl Entry {
     pub fn normalize_gallery(&mut self) {
@@ -166,7 +174,7 @@ impl Entry {
         .to_lowercase()
     }
 }
-#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(default)]
 pub struct Filters {
     pub query: String,
@@ -182,6 +190,12 @@ pub struct Filters {
     pub tag: String,
     pub custom_name: String,
     pub custom_value: String,
+    pub radius_lat: Option<f64>,
+    pub radius_lon: Option<f64>,
+    pub radius_km: Option<f64>,
+    pub availability: String,
+    pub due_only: bool,
+    pub today: String,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -203,6 +217,18 @@ pub struct Summary {
     pub tags: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub custom_fields: Vec<CustomField>,
+    #[serde(default)]
+    pub latitude: Option<f64>,
+    #[serde(default)]
+    pub longitude: Option<f64>,
+    #[serde(default = "default_availability")]
+    pub availability: String,
+    #[serde(default)]
+    pub checked_at: String,
+    #[serde(default)]
+    pub reminder_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distance_km: Option<f64>,
 }
 #[derive(Debug, Serialize)]
 pub struct Catalog {
@@ -218,7 +244,7 @@ pub struct Collection {
     pub name: String,
     pub count: usize,
 }
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct SavedSearch {
     pub id: String,
     pub name: String,
@@ -234,6 +260,146 @@ pub struct PriceChange {
     pub new_price_text: String,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CheckEvent {
+    pub checked_at: String,
+    pub availability: String,
+}
+#[derive(Clone, Debug, Serialize)]
+pub struct Reminder {
+    pub entry_id: String,
+    pub title: String,
+    pub reminder_at: String,
+    pub availability: String,
+    pub checked_at: String,
+}
+pub fn default_availability() -> String {
+    "unknown".into()
+}
+pub fn valid_availability(value: &str) -> bool {
+    matches!(value, "unknown" | "available" | "unavailable" | "reserved")
+}
+pub fn valid_coords(lat: f64, lon: f64) -> bool {
+    lat.is_finite()
+        && lon.is_finite()
+        && (-90.0..=90.0).contains(&lat)
+        && (-180.0..=180.0).contains(&lon)
+}
+pub fn valid_date(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 10
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || !b
+            .iter()
+            .enumerate()
+            .all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit())
+    {
+        return false;
+    }
+    let Ok(year) = s[0..4].parse::<i32>() else {
+        return false;
+    };
+    let Ok(month) = s[5..7].parse::<u8>() else {
+        return false;
+    };
+    let Ok(day) = s[8..10].parse::<u8>() else {
+        return false;
+    };
+    let Ok(month) = time::Month::try_from(month) else {
+        return false;
+    };
+    year >= 1 && time::Date::from_calendar_date(year, month, day).is_ok()
+}
+pub fn valid_checked_at(s: &str) -> bool {
+    if valid_date(s) {
+        return true;
+    }
+    let Some((date, clock)) = s.split_once('T') else {
+        return false;
+    };
+    if !valid_date(date) || !clock.is_ascii() {
+        return false;
+    }
+    let (main, tz_ok) = if let Some(main) = clock.strip_suffix('Z') {
+        (main, true)
+    } else if let Some((i, _)) = clock.char_indices().find(|(_, c)| matches!(c, '+' | '-')) {
+        let (main, zone) = clock.split_at(i);
+        let z = zone.as_bytes();
+        let valid = z.len() == 6
+            && z[3] == b':'
+            && z[1..3].iter().chain(z[4..6].iter()).all(u8::is_ascii_digit)
+            && zone[1..3].parse::<u8>().is_ok_and(|v| v <= 23)
+            && zone[4..6].parse::<u8>().is_ok_and(|v| v <= 59);
+        (main, valid)
+    } else {
+        ("", false)
+    };
+    if !tz_ok {
+        return false;
+    }
+    let (clock, fraction_ok) = if let Some((clock, fraction)) = main.split_once('.') {
+        (
+            clock,
+            !fraction.is_empty()
+                && fraction.len() <= 9
+                && fraction.bytes().all(|b| b.is_ascii_digit()),
+        )
+    } else {
+        (main, true)
+    };
+    let b = clock.as_bytes();
+    fraction_ok
+        && b.len() == 8
+        && b[2] == b':'
+        && b[5] == b':'
+        && b.iter()
+            .enumerate()
+            .all(|(i, c)| i == 2 || i == 5 || c.is_ascii_digit())
+        && clock[0..2].parse::<u8>().is_ok_and(|v| v <= 23)
+        && clock[3..5].parse::<u8>().is_ok_and(|v| v <= 59)
+        && clock[6..8].parse::<u8>().is_ok_and(|v| v <= 59)
+}
+pub fn today_utc() -> String {
+    let n = now();
+    n.get(..10).unwrap_or_default().into()
+}
+/// Great-circle distance in kilometers, without a network or a map provider.
+pub fn haversine_km(lat: f64, lon: f64, other_lat: f64, other_lon: f64) -> f64 {
+    let (lat, other_lat) = (lat.to_radians(), other_lat.to_radians());
+    let a = ((other_lat - lat) / 2.0).sin().powi(2)
+        + lat.cos() * other_lat.cos() * ((other_lon - lon).to_radians() / 2.0).sin().powi(2);
+    6371.0088 * 2.0 * a.clamp(0.0, 1.0).sqrt().asin()
+}
+impl Entry {
+    pub fn normalize_location(&mut self) -> Rp<()> {
+        match (self.latitude, self.longitude) {
+            (None, None) => {}
+            (Some(lat), Some(lon)) if valid_coords(lat, lon) => {}
+            _ => {
+                return Err(
+                    "Укажите обе координаты: широта от -90 до 90, долгота от -180 до 180.".into(),
+                );
+            }
+        }
+        self.availability = self.availability.trim().to_ascii_lowercase();
+        if self.availability.is_empty() {
+            self.availability = default_availability()
+        }
+        if !valid_availability(&self.availability) {
+            return Err("Неизвестный статус доступности.".into());
+        }
+        self.checked_at = self.checked_at.trim().to_owned();
+        self.reminder_at = self.reminder_at.trim().to_owned();
+        if !self.checked_at.is_empty() && !valid_checked_at(&self.checked_at) {
+            return Err("Некорректная дата проверки.".into());
+        }
+        if !self.reminder_at.is_empty() && !valid_date(&self.reminder_at) {
+            return Err("Укажите дату напоминания в формате ГГГГ-ММ-ДД.".into());
+        }
+        Ok(())
+    }
+}
 pub fn checked_url(s: &str) -> Rp<Url> {
     let u =
         Url::parse(s.trim()).map_err(|_| "Нужна корректная ссылка HTTP или HTTPS.".to_string())?;
@@ -400,6 +566,7 @@ pub fn validate(e: &mut Entry) -> Rp<()> {
     }
     e.normalize_gallery();
     e.normalize_extras()?;
+    e.normalize_location()?;
     if e.photos.len() > 12 {
         return Err("Не более 12 фотографий и планировок.".into());
     }
@@ -439,6 +606,38 @@ mod tests {
             value: "Другой".into(),
         });
         assert!(old.normalize_extras().is_err());
+    }
+    #[test]
+    fn coordinates_calendar_and_distance() {
+        assert!(valid_coords(0.0, 0.0));
+        assert!(valid_coords(-90.0, 180.0));
+        assert!(!valid_coords(91.0, 0.0));
+        assert!(!valid_coords(0.0, 181.0));
+        assert!(!valid_coords(f64::NAN, 0.0));
+        assert!(valid_date("2028-02-29"));
+        assert!(!valid_date("2027-02-29"));
+        assert!(!valid_date("2027-2-01"));
+        assert!(!valid_date("0000-01-01"));
+        assert!(!valid_date("2027-04-31"));
+        assert!(valid_checked_at("2027-01-01T01:02:03.123456789Z"));
+        assert!(valid_checked_at("2027-01-01T01:02:03+03:00"));
+        assert!(valid_checked_at("2027-01-01"));
+        assert!(!valid_checked_at("2027-01-01T25:02:03Z"));
+        assert!(!valid_checked_at("2027-01-01T01:02:03+03:75"));
+        assert!(valid_checked_at(&now()));
+        assert!(haversine_km(0., 0., 0., 0.).abs() < 1e-10);
+        assert!((haversine_km(0., 0., 0., 1.) - 111.195).abs() < 0.01);
+        assert!((haversine_km(0., 179.9, 0., -179.9) - 22.239).abs() < 0.01);
+        assert!((haversine_km(0., 0., 0., 180.) - 20015.114).abs() < 0.1);
+        let mut e = Entry::default();
+        e.latitude = Some(0.0);
+        assert!(e.normalize_location().is_err());
+        e.longitude = Some(0.0);
+        e.reminder_at = "2027-02-29".into();
+        assert!(e.normalize_location().is_err());
+        e.reminder_at = "2028-02-29".into();
+        e.normalize_location().unwrap();
+        assert_eq!(e.availability, "unknown");
     }
     #[test]
     fn numbers_urls() {

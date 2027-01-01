@@ -2,6 +2,7 @@
 mod autobackup;
 mod bulk_import;
 mod duplicate;
+mod finance;
 mod importer;
 mod model;
 mod store;
@@ -169,6 +170,32 @@ fn test_bulk_preview(s: State<'_, AppState>) -> Rp<BulkReview> {
 #[tauri::command]
 fn price_history(s: State<'_, AppState>, id: String) -> Rp<Vec<PriceChange>> {
     s.store()?.price_history(&id)
+}
+
+#[tauri::command]
+fn record_check(s: State<'_, AppState>, id: String, status: String) -> Rp<Entry> {
+    s.store()?.record_check(&id, &status)
+}
+#[tauri::command]
+fn check_history(s: State<'_, AppState>, id: String) -> Rp<Vec<CheckEvent>> {
+    s.store()?.check_history(&id)
+}
+#[tauri::command]
+fn due_reminders(s: State<'_, AppState>, today: String) -> Rp<Vec<Reminder>> {
+    s.store()?.due_reminders(&today)
+}
+#[tauri::command]
+fn mortgage_calc(
+    price: f64,
+    down_payment: f64,
+    annual_rate: f64,
+    months: u32,
+) -> Rp<finance::MortgageResult> {
+    finance::mortgage(price, down_payment, annual_rate, months)
+}
+#[tauri::command]
+fn installment_calc(price: f64, down_payment: f64, months: u32) -> Rp<finance::InstallmentResult> {
+    finance::installment(price, down_payment, months)
 }
 
 #[derive(serde::Serialize)]
@@ -528,6 +555,11 @@ fn main() {
             bulk_save,
             test_bulk_preview,
             price_history,
+            record_check,
+            check_history,
+            due_reminders,
+            mortgage_calc,
+            installment_calc,
             backup_status,
             backup_now,
             backup_folder,
