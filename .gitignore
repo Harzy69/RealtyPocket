@@ -1,0 +1,7 @@
+*.exe
+*.pdb
+*.json
+*.bak
+*.tmp
+TEST-RESULT.txt
+IMPORT-RESULT.txt
