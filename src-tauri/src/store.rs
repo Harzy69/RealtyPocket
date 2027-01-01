@@ -868,6 +868,7 @@ impl Store {
         t.execute("INSERT INTO meta(key,value) VALUES('migration_v7','complete') ON CONFLICT(key) DO UPDATE SET value=excluded.value",[]).map_err(err)?;
         t.execute("INSERT INTO meta(key,value) VALUES('migration_v8','complete') ON CONFLICT(key) DO UPDATE SET value=excluded.value",[]).map_err(err)?;
         t.execute("INSERT INTO meta(key,value) VALUES('migration_v9','complete') ON CONFLICT(key) DO UPDATE SET value=excluded.value",[]).map_err(err)?;
+        t.execute("INSERT INTO meta(key,value) VALUES('migration_v10','complete') ON CONFLICT(key) DO UPDATE SET value=excluded.value",[]).map_err(err)?;
         t.commit().map_err(err)?;
         Ok(s)
     }
@@ -1632,6 +1633,20 @@ impl Store {
             .map_err(err)?
             .unwrap_or("light".into()),
         )
+    }
+    pub fn offline_mode(&self) -> Rp<bool> {
+        let value: Option<String> = self
+            .connect()?
+            .query_row("SELECT value FROM meta WHERE key='offline_mode'", [], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(err)?;
+        Ok(value.as_deref() == Some("true"))
+    }
+    pub fn set_offline_mode(&self, enabled: bool) -> Rp<()> {
+        self.connect()?.execute("INSERT INTO meta(key,value) VALUES('offline_mode',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[if enabled{"true"}else{"false"}]).map_err(err)?;
+        Ok(())
     }
     pub fn set_theme(&self, theme: &str) -> Rp<()> {
         if !["dark", "light"].contains(&theme) {
@@ -3361,6 +3376,17 @@ mod tests {
         );
         assert_eq!(d.total, 4);
         assert_eq!(d.created_known, 3);
+    }
+    #[test]
+    fn offline_mode_default_and_reopen() {
+        let d = tempfile::tempdir().unwrap();
+        let s = Store::init(d.path().to_path_buf()).unwrap();
+        assert!(!s.offline_mode().unwrap());
+        s.set_offline_mode(true).unwrap();
+        let reopened = Store::init(d.path().to_path_buf()).unwrap();
+        assert!(reopened.offline_mode().unwrap());
+        reopened.set_offline_mode(false).unwrap();
+        assert!(!s.offline_mode().unwrap());
     }
     #[test]
     fn malformed_migration_keeps_original() {

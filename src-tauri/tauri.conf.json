@@ -1,6 +1,6 @@
 {
   "productName": "RealtyPocket",
-  "version": "9.0.0",
+  "version": "10.0.0",
   "identifier": "com.realtypocket.catalog",
   "build": {
     "frontendDist": "../ui"
@@ -10,7 +10,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "RealtyPocket 9.0 — Workspace",
+        "title": "RealtyPocket 10.0 — Workspace",
         "width": 1280,
         "height": 800,
         "minWidth": 1000,
@@ -25,7 +25,7 @@
   "bundle": {
     "active": false,
     "icon": [
-      "icons/app.ico"
+      "icons/app.ico", "icons/app.png"
     ]
   }
 }

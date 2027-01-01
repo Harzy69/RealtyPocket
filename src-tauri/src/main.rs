@@ -1,4 +1,7 @@
-#![cfg_attr(all(not(debug_assertions), not(test)), windows_subsystem = "windows")]
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions), not(test)),
+    windows_subsystem = "windows"
+)]
 mod autobackup;
 mod bulk_import;
 mod duplicate;
@@ -7,6 +10,7 @@ mod importer;
 mod model;
 mod pdf_export;
 mod store;
+mod update_check;
 use model::*;
 use std::{
     path::{Path, PathBuf},
@@ -404,8 +408,37 @@ fn get_theme(s: State<'_, AppState>) -> Rp<String> {
 fn set_theme(s: State<'_, AppState>, theme: String) -> Rp<()> {
     s.store()?.set_theme(&theme)
 }
+fn require_online(s: &AppState) -> Rp<()> {
+    if s.store()?.offline_mode()? {
+        Err("Включён режим без интернета. Отключите его для сетевых действий.".into())
+    } else {
+        Ok(())
+    }
+}
 #[tauri::command]
-async fn import_url(url: String) -> Rp<Entry> {
+fn get_offline_mode(s: State<'_, AppState>) -> Rp<bool> {
+    s.store()?.offline_mode()
+}
+#[tauri::command]
+fn set_offline_mode(s: State<'_, AppState>, enabled: bool) -> Rp<()> {
+    s.store()?.set_offline_mode(enabled)
+}
+#[tauri::command]
+async fn check_update(s: State<'_, AppState>) -> Rp<update_check::UpdateInfo> {
+    require_online(&s)?;
+    work(update_check::check).await
+}
+#[tauri::command]
+fn test_update_fixture(s: State<'_, AppState>) -> Rp<update_check::UpdateInfo> {
+    if s.test_report.is_none() {
+        return Err("Тестовый режим не активирован.".into());
+    }
+    let body = serde_json::json!({"tag_name":"v10.1.0","html_url":"https://github.com/Harzy69/RealtyPocket/releases/tag/v10.1.0","draft":false,"prerelease":false,"assets":[{"name":"RealtyPocket-10.1.0-Windows-x64.zip","state":"uploaded","size":1000,"digest":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","browser_download_url":"https://github.com/Harzy69/RealtyPocket/releases/download/v10.1.0/RealtyPocket-10.1.0-Windows-x64.zip"}]});
+    update_check::parse(&body.to_string(), env!("CARGO_PKG_VERSION"))
+}
+#[tauri::command]
+async fn import_url(s: State<'_, AppState>, url: String) -> Rp<Entry> {
+    require_online(&s)?;
     work(move || importer::fetch(&url)).await
 }
 #[tauri::command]
@@ -563,7 +596,8 @@ async fn excel_export(s: State<'_, AppState>, ids: Vec<String>) -> Rp<Option<Str
     .await
 }
 #[tauri::command]
-fn open_link(url: String) -> Rp<()> {
+fn open_link(s: State<'_, AppState>, url: String) -> Rp<()> {
+    require_online(&s)?;
     let u = checked_url(&url)?;
     open::that(u.as_str()).map_err(err)
 }
@@ -708,6 +742,10 @@ fn main() {
             backup_folder,
             recover_copy,
             get_theme,
+            get_offline_mode,
+            set_offline_mode,
+            check_update,
+            test_update_fixture,
             set_theme,
             import_url,
             import_clipboard,
