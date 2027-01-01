@@ -37,7 +37,9 @@ CREATE TABLE IF NOT EXISTS entry_location(entry_id TEXT PRIMARY KEY NOT NULL REF
 CREATE INDEX IF NOT EXISTS idx_entry_location_reminder ON entry_location(reminder_at);
 CREATE INDEX IF NOT EXISTS idx_entry_location_availability ON entry_location(availability);
 CREATE TABLE IF NOT EXISTS entry_checks(entry_id TEXT NOT NULL REFERENCES entries(id) ON DELETE CASCADE,seq INTEGER NOT NULL,checked_at TEXT NOT NULL,availability TEXT NOT NULL CHECK(availability IN ('unknown','available','unavailable','reserved')),PRIMARY KEY(entry_id,seq));
-CREATE TABLE IF NOT EXISTS collection_profiles(collection_id TEXT PRIMARY KEY NOT NULL REFERENCES collections(id) ON DELETE CASCADE,profile_json TEXT NOT NULL);";
+CREATE TABLE IF NOT EXISTS collection_profiles(collection_id TEXT PRIMARY KEY NOT NULL REFERENCES collections(id) ON DELETE CASCADE,profile_json TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS entry_created(entry_id TEXT PRIMARY KEY NOT NULL REFERENCES entries(id) ON DELETE CASCADE,created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_entry_created_at ON entry_created(created_at DESC);";
 fn from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Entry> {
     Ok(Entry {
         id: r.get(0)?,
@@ -72,6 +74,9 @@ fn gallery(c: &Connection, id: &str) -> Rp<Vec<Photo>> {
 fn put(c: &Connection, e: &Entry) -> Rp<()> {
     put_core(c, e)?;
     put_location(c, e)?;
+    put_extras(c, e)
+}
+fn put_extras(c: &Connection, e: &Entry) -> Rp<()> {
     let tags_json = serde_json::to_string(&e.tags).map_err(err)?;
     let fields_json = serde_json::to_string(&e.custom_fields).map_err(err)?;
     let old: Option<(String, String)> = c
@@ -115,6 +120,181 @@ fn put(c: &Connection, e: &Entry) -> Rp<()> {
         .map_err(err)?;
     }
     Ok(())
+}
+fn mark_created(c: &Connection, id: &str, at: &str) -> Rp<()> {
+    if !valid_checked_at(at) {
+        return Err("Некорректная дата добавления объекта.".into());
+    }
+    c.execute(
+        "INSERT OR IGNORE INTO entry_created(entry_id,created_at) VALUES(?,?)",
+        params![id, at],
+    )
+    .map_err(err)?;
+    Ok(())
+}
+const UI_PREF_KEY: &str = "ui_preferences_v9";
+fn stored_prefs(c: &Connection) -> Rp<Option<UiPreferences>> {
+    let value: Option<String> = c
+        .query_row("SELECT value FROM meta WHERE key=?", [UI_PREF_KEY], |r| {
+            r.get(0)
+        })
+        .optional()
+        .map_err(err)?;
+    // Invalid legacy/manual configuration falls back to safe defaults.
+    Ok(value
+        .and_then(|v| serde_json::from_str::<UiPreferences>(&v).ok())
+        .and_then(|mut p| p.normalize().ok().map(|_| p)))
+}
+fn median(values: &mut [f64]) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_unstable_by(f64::total_cmp);
+    let mid = values.len() / 2;
+    Some(if values.len() % 2 == 1 {
+        values[mid]
+    } else {
+        values[mid - 1] / 2.0 + values[mid] / 2.0
+    })
+}
+fn recent(c: &Connection, added: bool) -> Rp<Vec<DashboardRecent>> {
+    let sql = if added {
+        "SELECT entries.id,entries.title,entries.status,COALESCE(geo.availability,'unknown'),entries.updated,ec.created_at FROM entries JOIN entry_created AS ec ON ec.entry_id=entries.id LEFT JOIN entry_location AS geo ON geo.entry_id=entries.id ORDER BY julianday(ec.created_at) DESC,entries.id"
+    } else {
+        "SELECT entries.id,entries.title,entries.status,COALESCE(geo.availability,'unknown'),entries.updated,COALESCE(ec.created_at,'') FROM entries LEFT JOIN entry_created AS ec ON ec.entry_id=entries.id LEFT JOIN entry_location AS geo ON geo.entry_id=entries.id WHERE entries.updated<>'' ORDER BY julianday(entries.updated) DESC,entries.id"
+    };
+    let mut st = c.prepare(sql).map_err(err)?;
+    let rows = st
+        .query_map([], |r| {
+            Ok(DashboardRecent {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                status: r.get(2)?,
+                availability: r.get(3)?,
+                updated: r.get(4)?,
+                created_at: r.get(5)?,
+            })
+        })
+        .map_err(err)?;
+    let mut result = Vec::new();
+    for row in rows {
+        let mut row = row.map_err(err)?;
+        if !valid_checked_at(&row.updated) {
+            row.updated.clear();
+        }
+        if !valid_checked_at(&row.created_at) {
+            row.created_at.clear();
+        }
+        if (added && !row.created_at.is_empty()) || (!added && !row.updated.is_empty()) {
+            result.push(row);
+        }
+        if result.len() == 8 {
+            break;
+        }
+    }
+    Ok(result)
+}
+struct BatchChange {
+    entry: Entry,
+    tags_changed: bool,
+    reminder_changed: bool,
+}
+fn plan_batch(
+    c: &Connection,
+    ids: &[String],
+    patch: &BatchPatch,
+) -> Rp<(BatchResult, Vec<BatchChange>)> {
+    let mut patch = patch.clone();
+    patch.normalize()?;
+    let mut seen = HashSet::new();
+    let mut unique = Vec::new();
+    for id in ids {
+        if seen.insert(id.as_str()) {
+            unique.push(id);
+            if unique.len() > 500 {
+                return Err("За один раз можно изменить не более 500 объектов.".into());
+            }
+        }
+    }
+    if unique.is_empty() {
+        return Err("Выберите хотя бы один объект.".into());
+    }
+    if let Some(expected) = &patch.expected_updated {
+        if expected.len() != unique.len() || unique.iter().any(|id| !expected.contains_key(*id)) {
+            return Err("Выбор изменился после предпросмотра; повторите проверку.".into());
+        }
+    }
+    let removed: HashSet<_> = patch.remove_tags.iter().map(|s| s.to_lowercase()).collect();
+    let mut expected_updated = BTreeMap::new();
+    let mut changes = Vec::new();
+    for id in unique {
+        // Intentionally load only row metadata, never gallery bytes.
+        let mut e = c
+            .query_row(
+                &format!("SELECT {COLS} FROM entries WHERE id=?"),
+                [id],
+                from_row,
+            )
+            .optional()
+            .map_err(err)?
+            .ok_or("Один из выбранных объектов больше не существует; изменения не выполнены.")?;
+        if patch
+            .expected_updated
+            .as_ref()
+            .is_some_and(|expected| expected.get(id) != Some(&e.updated))
+        {
+            return Err("Один из объектов изменён после предпросмотра. Повторите проверку.".into());
+        }
+        expected_updated.insert(e.id.clone(), e.updated.clone());
+        load_extras(c, &mut e)?;
+        load_location(c, &mut e)?;
+        let old_status = e.status.clone();
+        let old_tags = e.tags.clone();
+        let old_reminder = e.reminder_at.clone();
+        if let Some(status) = &patch.status {
+            e.status = status.clone();
+        }
+        if !patch.add_tags.is_empty() || !removed.is_empty() {
+            e.tags.retain(|tag| !removed.contains(&tag.to_lowercase()));
+            let mut keys: HashSet<_> = e.tags.iter().map(|tag| tag.to_lowercase()).collect();
+            for tag in &patch.add_tags {
+                if keys.insert(tag.to_lowercase()) {
+                    e.tags.push(tag.clone())
+                }
+            }
+            // Different selected rows can have different existing tag counts.
+            // Every changed row is validated before any write is performed.
+            let mut tags_only = Entry {
+                tags: std::mem::take(&mut e.tags),
+                ..Entry::default()
+            };
+            tags_only.normalize_extras()?;
+            e.tags = tags_only.tags;
+        }
+        if let Some(date) = &patch.reminder_at {
+            e.reminder_at = date.clone();
+        }
+        let tags_changed = e.tags != old_tags;
+        let reminder_changed = e.reminder_at != old_reminder;
+        if e.status != old_status || tags_changed || reminder_changed {
+            changes.push(BatchChange {
+                entry: e,
+                tags_changed,
+                reminder_changed,
+            });
+        }
+    }
+    let selected = expected_updated.len();
+    let changed = changes.len();
+    Ok((
+        BatchResult {
+            selected,
+            changed,
+            unchanged: selected - changed,
+            expected_updated,
+        },
+        changes,
+    ))
 }
 fn load_location(c: &Connection, e: &mut Entry) -> Rp<()> {
     let value:Option<(Option<f64>,Option<f64>,String,String,String)> = c.query_row("SELECT latitude,longitude,availability,checked_at,reminder_at FROM entry_location WHERE entry_id=?",[&e.id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional().map_err(err)?;
@@ -420,6 +600,11 @@ struct BackupCheckHistory {
     events: Vec<CheckEvent>,
 }
 #[derive(serde::Serialize, serde::Deserialize)]
+struct BackupCreated {
+    entry_id: String,
+    created_at: String,
+}
+#[derive(serde::Serialize, serde::Deserialize)]
 struct BackupDocument {
     version: u8,
     entries: Vec<Entry>,
@@ -429,6 +614,10 @@ struct BackupDocument {
     saved_searches: Vec<SavedSearch>,
     #[serde(default)]
     check_history: Vec<BackupCheckHistory>,
+    #[serde(default)]
+    created: Vec<BackupCreated>,
+    #[serde(default)]
+    ui_preferences: Option<UiPreferences>,
 }
 
 fn read_backup(path: &Path) -> Rp<BackupDocument> {
@@ -457,16 +646,18 @@ fn read_backup(path: &Path) -> Rp<BackupDocument> {
         |e| format!("Не удалось прочитать резервную копию: {e}. Исходный файл сохранён.");
     let mut doc = if first == Some(b'[') {
         BackupDocument {
-            version: 8,
+            version: 9,
             entries: serde_json::from_reader(r).map_err(parse_err)?,
             collections: vec![],
             price_history: vec![],
             saved_searches: vec![],
             check_history: vec![],
+            created: vec![],
+            ui_preferences: None,
         }
     } else {
         let doc: BackupDocument = serde_json::from_reader(r).map_err(parse_err)?;
-        if !matches!(doc.version, 5 | 6 | 7 | 8) {
+        if !matches!(doc.version, 5 | 6 | 7 | 8 | 9) {
             return Err("Неподдерживаемая версия резервной копии.".into());
         }
         doc
@@ -547,6 +738,18 @@ fn read_backup(path: &Path) -> Rp<BackupDocument> {
             }
         }
     }
+    let mut created_ids = HashSet::new();
+    for created in &doc.created {
+        if !ids.contains(&created.entry_id)
+            || !created_ids.insert(created.entry_id.clone())
+            || !valid_checked_at(&created.created_at)
+        {
+            return Err("Некорректные даты добавления объектов в резервной копии.".into());
+        }
+    }
+    if let Some(prefs) = &mut doc.ui_preferences {
+        prefs.normalize()?;
+    }
     Ok(doc)
 }
 
@@ -556,6 +759,8 @@ fn read_legacy(path: &Path) -> Rp<Vec<Entry>> {
         || !doc.price_history.is_empty()
         || !doc.saved_searches.is_empty()
         || !doc.check_history.is_empty()
+        || !doc.created.is_empty()
+        || doc.ui_preferences.is_some()
     {
         return Err("Для этой копии используйте функцию «Восстановить JSON».".into());
     }
@@ -662,6 +867,7 @@ impl Store {
         // Additive tables created above: no legacy rows are rewritten.
         t.execute("INSERT INTO meta(key,value) VALUES('migration_v7','complete') ON CONFLICT(key) DO UPDATE SET value=excluded.value",[]).map_err(err)?;
         t.execute("INSERT INTO meta(key,value) VALUES('migration_v8','complete') ON CONFLICT(key) DO UPDATE SET value=excluded.value",[]).map_err(err)?;
+        t.execute("INSERT INTO meta(key,value) VALUES('migration_v9','complete') ON CONFLICT(key) DO UPDATE SET value=excluded.value",[]).map_err(err)?;
         t.commit().map_err(err)?;
         Ok(s)
     }
@@ -928,6 +1134,9 @@ impl Store {
             !e.checked_at.is_empty()
         };
         put(&t, &e)?;
+        if previous_key.is_none() {
+            mark_created(&t, &e.id, &e.updated)?;
+        }
         observe_price(&t, &e.id, &e.price, &e.updated)?;
         if should_record {
             observe_check(&t, &e)?;
@@ -965,6 +1174,7 @@ impl Store {
             }
             e.updated = now();
             put(&t, &e)?;
+            mark_created(&t, &e.id, &e.updated)?;
             observe_price(&t, &e.id, &e.price, &e.updated)?;
             // For a file import, a missing check timestamp is unknown, not "now".
             observe_check(&t, &e)?;
@@ -972,6 +1182,45 @@ impl Store {
         }
         t.commit().map_err(err)?;
         Ok((added, skipped))
+    }
+    pub fn preview_batch_edit(&self, ids: &[String], patch: &BatchPatch) -> Rp<BatchResult> {
+        let mut c = self.connect()?;
+        let t = c
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(err)?;
+        let (result, _) = plan_batch(&t, ids, patch)?;
+        t.commit().map_err(err)?;
+        Ok(result)
+    }
+    pub fn batch_edit(&self, ids: &[String], patch: &BatchPatch) -> Rp<BatchResult> {
+        let mut c = self.connect()?;
+        let t = c
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(err)?;
+        let (mut result, changes) = plan_batch(&t, ids, patch)?;
+        let updated = now();
+        for change in changes {
+            let mut e = change.entry;
+            e.updated = updated.clone();
+            // Do not call put_core/save: that path handles galleries, URLs,
+            // prices and history; the batch patch must never touch those.
+            t.execute(
+                "UPDATE entries SET status=?,search_key=?,updated=? WHERE id=?",
+                params![e.status, e.search_key(), e.updated, e.id],
+            )
+            .map_err(err)?;
+            if change.tags_changed {
+                put_extras(&t, &e)?;
+            }
+            if change.reminder_changed {
+                put_location(&t, &e)?;
+            }
+            result
+                .expected_updated
+                .insert(e.id.clone(), e.updated.clone());
+        }
+        t.commit().map_err(err)?;
+        Ok(result)
     }
     pub fn delete(&self, id: &str) -> Rp<()> {
         let c = self.connect()?;
@@ -1274,6 +1523,105 @@ impl Store {
             .map_err(err)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(err)
     }
+    pub fn dashboard(&self, today: &str) -> Rp<DashboardStats> {
+        let today = local_today(today)?;
+        let mut c = self.connect()?;
+        let t = c
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(err)?;
+        let mut status_counts: BTreeMap<String, usize> =
+            ["Новый", "Рассматриваю", "Избранное", "Архив"]
+                .into_iter()
+                .map(|s| (s.into(), 0))
+                .collect();
+        let mut availability_counts: BTreeMap<String, usize> =
+            ["unknown", "available", "unavailable", "reserved"]
+                .into_iter()
+                .map(|s| (s.into(), 0))
+                .collect();
+        let (mut prices, mut areas, mut ratios) = (Vec::new(), Vec::new(), Vec::new());
+        {
+            let mut st=t.prepare("SELECT entries.status,COALESCE(geo.availability,'unknown'),price_num,area_num FROM entries LEFT JOIN entry_location AS geo ON geo.entry_id=entries.id").map_err(err)?;
+            let rows = st
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<f64>>(2)?,
+                        r.get::<_, Option<f64>>(3)?,
+                    ))
+                })
+                .map_err(err)?;
+            for row in rows {
+                let (status, availability, price, area) = row.map_err(err)?;
+                *status_counts.entry(status).or_default() += 1;
+                *availability_counts.entry(availability).or_default() += 1;
+                let price = price.filter(|v| v.is_finite() && *v > 0.0);
+                let area = area.filter(|v| v.is_finite() && *v > 0.0);
+                if let Some(p) = price {
+                    prices.push(p);
+                }
+                if let Some(a) = area {
+                    areas.push(a);
+                }
+                if let (Some(p), Some(a)) = (price, area) {
+                    let ratio = p / a;
+                    if ratio.is_finite() && ratio > 0.0 {
+                        ratios.push(ratio);
+                    }
+                }
+            }
+        }
+        let (photo_count,with_photos):(i64,i64)=t.query_row("SELECT count(*),count(DISTINCT photos.entry_id) FROM photos JOIN entries ON entries.id=photos.entry_id",[],|r|Ok((r.get(0)?,r.get(1)?))).map_err(err)?;
+        let due_reminders: i64 = t
+            .query_row(
+                "SELECT count(*) FROM entry_location WHERE reminder_at<>'' AND reminder_at<=?",
+                [today],
+                |r| r.get(0),
+            )
+            .map_err(err)?;
+        let created_known = {
+            let mut st = t
+                .prepare("SELECT created_at FROM entry_created")
+                .map_err(err)?;
+            let rows = st.query_map([], |r| r.get::<_, String>(0)).map_err(err)?;
+            let mut valid = 0usize;
+            for row in rows {
+                if valid_checked_at(&row.map_err(err)?) {
+                    valid += 1;
+                }
+            }
+            valid
+        };
+        let stats = DashboardStats {
+            total: status_counts.values().sum(),
+            status_counts,
+            availability_counts,
+            photo_count: usize::try_from(photo_count).map_err(err)?,
+            with_photos: usize::try_from(with_photos).map_err(err)?,
+            price_known: prices.len(),
+            area_known: areas.len(),
+            price_m2_known: ratios.len(),
+            median_price: median(&mut prices),
+            median_price_m2: median(&mut ratios),
+            median_area: median(&mut areas),
+            due_reminders: usize::try_from(due_reminders).map_err(err)?,
+            created_known,
+            recent_updated: recent(&t, false)?,
+            recent_added: recent(&t, true)?,
+        };
+        t.commit().map_err(err)?;
+        Ok(stats)
+    }
+    pub fn ui_preferences(&self) -> Rp<UiPreferences> {
+        Ok(stored_prefs(&self.connect()?)?.unwrap_or_default())
+    }
+    pub fn set_ui_preferences(&self, mut prefs: UiPreferences) -> Rp<UiPreferences> {
+        prefs.normalize()?;
+        let json = serde_json::to_string(&prefs).map_err(err)?;
+        self.connect()?.execute("INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",params![UI_PREF_KEY,json]).map_err(err)?;
+        Ok(prefs)
+    }
     pub fn theme(&self) -> Rp<String> {
         let c = self.connect()?;
         Ok(
@@ -1354,15 +1702,32 @@ impl Store {
             folder.entry_ids = rows.collect::<Result<Vec<String>, _>>().map_err(err)?;
         }
         let saved_searches = saved_searches(&t)?;
+        let created = {
+            let mut st = t
+                .prepare("SELECT entry_id,created_at FROM entry_created ORDER BY entry_id")
+                .map_err(err)?;
+            let rows = st
+                .query_map([], |r| {
+                    Ok(BackupCreated {
+                        entry_id: r.get(0)?,
+                        created_at: r.get(1)?,
+                    })
+                })
+                .map_err(err)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(err)?
+        };
+        let ui_preferences = stored_prefs(&t)?;
         t.commit().map_err(err)?;
         let count = entries.len();
         let doc = BackupDocument {
-            version: 8,
+            version: 9,
             entries,
             collections,
             price_history,
             saved_searches,
             check_history,
+            created,
+            ui_preferences,
         };
         // Do not allow the JSON export to replace the active SQLite database.
         if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
@@ -1399,6 +1764,12 @@ impl Store {
             .into_iter()
             .map(|h| (h.entry_id, h.events))
             .collect();
+        let created: HashMap<_, _> = doc
+            .created
+            .into_iter()
+            .map(|x| (x.entry_id, x.created_at))
+            .collect();
+        let ui_preferences = doc.ui_preferences;
         let mut added_ids = HashSet::new();
         let mut matching_ids = HashSet::new();
         let mut skipped = 0;
@@ -1435,6 +1806,9 @@ impl Store {
                     .is_none_or(|events| events.is_empty())
                 {
                     observe_check(&t, &e)?;
+                }
+                if let Some(at) = created.get(&e.id) {
+                    mark_created(&t, &e.id, at)?;
                 }
                 added_ids.insert(e.id.clone());
                 matching_ids.insert(e.id);
@@ -1480,6 +1854,15 @@ impl Store {
             let json = filters_json(&saved.filters)?;
             // Preserve all existing searches, including their current filters.
             t.execute("INSERT OR IGNORE INTO saved_searches(id,name,name_key,filters_json) VALUES(?,?,?,?)",params![saved.id,name,name_key,json]).map_err(err)?;
+        }
+        if let Some(prefs) = ui_preferences {
+            let json = serde_json::to_string(&prefs).map_err(err)?;
+            // Preserve a current user's settings, restore only if absent.
+            t.execute(
+                "INSERT OR IGNORE INTO meta(key,value) VALUES(?,?)",
+                params![UI_PREF_KEY, json],
+            )
+            .map_err(err)?;
         }
         let added = added_ids.len();
         t.commit().map_err(err)?;
@@ -2517,7 +2900,7 @@ mod tests {
         let path = src.path().join("v8.json");
         s.backup(&path).unwrap();
         let doc = read_backup(&path).unwrap();
-        assert_eq!(doc.version, 8);
+        assert_eq!(doc.version, 9);
         assert_eq!(doc.collections[0].profile, profile);
         let dst = tempfile::tempdir().unwrap();
         let out = Store::init(dst.path().to_path_buf()).unwrap();
@@ -2593,6 +2976,391 @@ mod tests {
                 .unwrap_err()
                 .contains("128")
         );
+    }
+    #[test]
+    fn dashboard_metrics_and_creation_migrate_without_guessing() {
+        let tmp = tempfile::tempdir().unwrap();
+        {
+            let c = Connection::open(tmp.path().join(DB)).unwrap();
+            let old_schema = SCHEMA
+                .split("CREATE TABLE IF NOT EXISTS entry_created")
+                .next()
+                .unwrap();
+            c.execute_batch(old_schema).unwrap();
+            c.execute("INSERT INTO meta(key,value) VALUES('migration_v3','complete'),('migration_v5','complete'),('migration_v6','complete'),('migration_v7','complete'),('migration_v8','complete')",[]).unwrap();
+            let mut original = demo();
+            original.normalize_gallery();
+            put_core(&c, &original).unwrap();
+            observe_price(&c, &original.id, &original.price, &original.updated).unwrap();
+        }
+        let s = Store::init(tmp.path().to_path_buf()).unwrap();
+        let initial = s.dashboard("2027-01-01").unwrap();
+        assert_eq!(initial.total, 1);
+        assert_eq!(initial.created_known, 0);
+        assert!(initial.recent_added.is_empty());
+        assert_eq!(initial.recent_updated[0].id, "legacy-1");
+        assert!(initial.recent_updated[0].created_at.is_empty());
+        let a = s
+            .save(Entry {
+                title: "Цена и площадь".into(),
+                status: "Избранное".into(),
+                price: "10 млн".into(),
+                area: "50".into(),
+                availability: "available".into(),
+                reminder_at: "2027-01-01".into(),
+                photos: vec![
+                    Photo {
+                        kind: "Фото".into(),
+                        data: "test-only".into(),
+                    },
+                    Photo {
+                        kind: "Планировка".into(),
+                        data: "test-plan".into(),
+                    },
+                ],
+                ..Entry::default()
+            })
+            .unwrap();
+        let b = s
+            .save(Entry {
+                title: "Нет известных значений".into(),
+                status: "Рассматриваю".into(),
+                price: "от 8 млн".into(),
+                area: "35-45".into(),
+                availability: "reserved".into(),
+                reminder_at: "2026-12-31".into(),
+                ..Entry::default()
+            })
+            .unwrap();
+        let c = s
+            .save(Entry {
+                title: "Архив".into(),
+                status: "Архив".into(),
+                price: "20 млн".into(),
+                area: "100".into(),
+                availability: "unavailable".into(),
+                reminder_at: "2027-02-01".into(),
+                ..Entry::default()
+            })
+            .unwrap();
+        let stats = s.dashboard("2027-01-01").unwrap();
+        assert_eq!(stats.total, 4);
+        for key in ["Новый", "Рассматриваю", "Избранное", "Архив"] {
+            assert_eq!(stats.status_counts[key], 1);
+        }
+        for key in ["unknown", "available", "reserved", "unavailable"] {
+            assert_eq!(stats.availability_counts[key], 1);
+        }
+        assert_eq!(stats.photo_count, 3);
+        assert_eq!(stats.with_photos, 2);
+        assert_eq!(stats.price_known, 3);
+        assert_eq!(stats.area_known, 3);
+        assert_eq!(stats.price_m2_known, 3);
+        assert_eq!(stats.median_price, Some(10_000_000.0));
+        assert_eq!(stats.median_area, Some(50.0));
+        assert_eq!(stats.median_price_m2, Some(200_000.0));
+        assert_eq!(stats.due_reminders, 2);
+        assert_eq!(stats.created_known, 3);
+        assert_eq!(stats.recent_added.len(), 3);
+        assert!(
+            stats
+                .recent_added
+                .iter()
+                .all(|r| valid_checked_at(&r.created_at))
+        );
+        assert!(stats.recent_added.iter().any(|r| r.id == a.id));
+        assert!(stats.recent_added.iter().any(|r| r.id == b.id));
+        assert!(stats.recent_added.iter().any(|r| r.id == c.id));
+        assert!(!stats.recent_added.iter().any(|r| r.id == "legacy-1"));
+        assert_eq!(stats.recent_updated.len(), 4);
+        assert!(s.dashboard("2027-02-30").is_err());
+        let empty = tempfile::tempdir().unwrap();
+        let empty_store = Store::init(empty.path().to_path_buf()).unwrap();
+        let no_data = empty_store.dashboard("2027-01-01").unwrap();
+        assert_eq!(no_data.total, 0);
+        assert_eq!(no_data.median_price, None);
+        assert_eq!(no_data.median_area, None);
+        assert_eq!(no_data.median_price_m2, None);
+        assert_eq!(no_data.price_known, 0);
+    }
+
+    #[test]
+    fn v9_creation_and_preferences_json_roundtrip_without_overwrite() {
+        let src = tempfile::tempdir().unwrap();
+        let s = Store::init(src.path().to_path_buf()).unwrap();
+        assert_eq!(s.ui_preferences().unwrap(), UiPreferences::default());
+        let prefs = s
+            .set_ui_preferences(UiPreferences {
+                columns: vec!["price".into(), "title".into(), "tags".into()],
+                sort: "price_m2".into(),
+                direction: "asc".into(),
+                cards: true,
+            })
+            .unwrap();
+        assert_eq!(prefs.columns, vec!["title", "price", "tags"]);
+        assert!(
+            s.set_ui_preferences(UiPreferences {
+                sort: "unknown".into(),
+                ..prefs.clone()
+            })
+            .is_err()
+        );
+        let a = s
+            .save(Entry {
+                title: "Новое добавление".into(),
+                status: "Новый".into(),
+                ..Entry::default()
+            })
+            .unwrap();
+        let candidate = Entry {
+            id: "bulk-new".into(),
+            title: "Импорт".into(),
+            status: "Новый".into(),
+            ..Entry::default()
+        };
+        s.bulk_save(vec![candidate]).unwrap();
+        let before = s.dashboard("2027-01-01").unwrap();
+        assert_eq!(before.created_known, 2);
+        let mut e = s.detail(&a.id).unwrap();
+        e.notes = "Изменено".into();
+        s.save(e).unwrap();
+        let after = s.dashboard("2027-01-01").unwrap();
+        let created = |d: &DashboardStats| {
+            d.recent_added
+                .iter()
+                .find(|r| r.id == a.id)
+                .unwrap()
+                .created_at
+                .clone()
+        };
+        assert_eq!(created(&before), created(&after));
+        let path = src.path().join("v9.json");
+        s.backup(&path).unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let out = Store::init(dst.path().to_path_buf()).unwrap();
+        assert_eq!(out.restore(&path).unwrap(), (2, 0));
+        assert_eq!(out.ui_preferences().unwrap(), prefs);
+        assert_eq!(out.dashboard("2027-01-01").unwrap().created_known, 2);
+        assert_eq!(
+            created(&out.dashboard("2027-01-01").unwrap()),
+            created(&after)
+        );
+        let local = out
+            .set_ui_preferences(UiPreferences {
+                cards: false,
+                direction: "desc".into(),
+                ..prefs.clone()
+            })
+            .unwrap();
+        assert_eq!(out.restore(&path).unwrap(), (0, 2));
+        assert_eq!(out.ui_preferences().unwrap(), local);
+        let reopen = Store::init(dst.path().to_path_buf()).unwrap();
+        assert_eq!(reopen.ui_preferences().unwrap(), local);
+        let old_json = src.path().join("v8.json");
+        let old_doc = serde_json::json!({"version":8,"entries":[{"Id":"v8-old","Title":"Прежняя запись","Status":"Новый","Updated":"2026-12-01T10:00:00Z"}],"collections":[],"price_history":[],"saved_searches":[],"check_history":[]});
+        fs::write(&old_json, serde_json::to_vec(&old_doc).unwrap()).unwrap();
+        out.restore(&old_json).unwrap();
+        assert_eq!(out.dashboard("2027-01-01").unwrap().created_known, 2);
+        // Corrupt local layout should not prevent opening the app.
+        let conn = out.connect().unwrap();
+        conn.execute(
+            "UPDATE meta SET value='bad json' WHERE key=?",
+            [UI_PREF_KEY],
+        )
+        .unwrap();
+        assert_eq!(out.ui_preferences().unwrap(), UiPreferences::default());
+    }
+
+    #[test]
+    fn batch_preview_apply_preserves_all_unrelated_data_and_rejects_stale() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = Store::init(tmp.path().to_path_buf()).unwrap();
+        let make = |id: &str| Entry {
+            title: id.into(),
+            link: format!("https://example.invalid/{id}"),
+            status: "Новый".into(),
+            price: "10 млн".into(),
+            area: "50".into(),
+            notes: "Личная заметка".into(),
+            description: "Описание".into(),
+            tags: vec!["Старый".into(), "Останется".into()],
+            custom_fields: vec![CustomField {
+                name: "Этаж".into(),
+                value: "3".into(),
+            }],
+            availability: "available".into(),
+            reminder_at: "2027-01-01".into(),
+            latitude: Some(55.0),
+            longitude: Some(37.0),
+            photos: vec![Photo {
+                kind: "Фото".into(),
+                data: "test-photo".into(),
+            }],
+            ..Entry::default()
+        };
+        let a = s.save(make("a")).unwrap();
+        let b = s.save(make("b")).unwrap();
+        let history = s.price_history(&a.id).unwrap();
+        let checks = s.check_history(&a.id).unwrap();
+        let ids = vec![a.id.clone(), b.id.clone(), a.id.clone()];
+        let patch = BatchPatch {
+            status: Some("Избранное".into()),
+            add_tags: vec![" Новая ".into(), "ОСТАНЕТСЯ".into()],
+            remove_tags: vec!["СТАРЫЙ".into()],
+            reminder_at: Some("2027-02-01".into()),
+            ..BatchPatch::default()
+        };
+        let preview = s.preview_batch_edit(&ids, &patch).unwrap();
+        assert_eq!(
+            (preview.selected, preview.changed, preview.unchanged),
+            (2, 2, 0)
+        );
+        assert_eq!(s.detail(&a.id).unwrap(), a);
+        let approved = BatchPatch {
+            expected_updated: Some(preview.expected_updated.clone()),
+            ..patch.clone()
+        };
+        let result = s.batch_edit(&ids, &approved).unwrap();
+        assert_eq!(
+            (result.selected, result.changed, result.unchanged),
+            (2, 2, 0)
+        );
+        let new_a = s.detail(&a.id).unwrap();
+        let new_b = s.detail(&b.id).unwrap();
+        assert_eq!(new_a.status, "Избранное");
+        assert_eq!(new_b.status, "Избранное");
+        assert_eq!(new_a.tags, vec!["Останется", "Новая"]);
+        assert_eq!(new_a.reminder_at, "2027-02-01");
+        assert_eq!(new_a.photos, a.photos);
+        assert_eq!(new_a.custom_fields, a.custom_fields);
+        assert_eq!(new_a.notes, a.notes);
+        assert_eq!(new_a.description, a.description);
+        assert_eq!(new_a.link, a.link);
+        assert_eq!(new_a.price, a.price);
+        assert_eq!(new_a.latitude, a.latitude);
+        assert_eq!(new_a.availability, a.availability);
+        assert_eq!(new_a.checked_at, a.checked_at);
+        assert_eq!(s.price_history(&a.id).unwrap(), history);
+        assert_eq!(s.check_history(&a.id).unwrap(), checks);
+        assert_eq!(s.preview_batch_edit(&ids, &patch).unwrap().changed, 0);
+        let other = BatchPatch {
+            status: Some("Архив".into()),
+            ..BatchPatch::default()
+        };
+        let p = s.preview_batch_edit(&ids, &other).unwrap();
+        s.connect()
+            .unwrap()
+            .execute(
+                "UPDATE entries SET updated='2000-01-01T00:00:00Z' WHERE id=?",
+                [&b.id],
+            )
+            .unwrap();
+        assert!(
+            s.batch_edit(
+                &ids,
+                &BatchPatch {
+                    expected_updated: Some(p.expected_updated),
+                    ..other.clone()
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(s.detail(&a.id).unwrap().status, "Избранное");
+        assert!(
+            s.batch_edit(&[a.id.clone(), "missing".into()], &other)
+                .is_err()
+        );
+        assert_eq!(s.detail(&a.id).unwrap().status, "Избранное");
+        let clear = BatchPatch {
+            reminder_at: Some(String::new()),
+            ..BatchPatch::default()
+        };
+        assert_eq!(s.batch_edit(&[a.id.clone()], &clear).unwrap().changed, 1);
+        assert!(s.detail(&a.id).unwrap().reminder_at.is_empty());
+    }
+
+    #[test]
+    fn batch_rejects_overfill_and_limits_before_any_write() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = Store::init(tmp.path().to_path_buf()).unwrap();
+        let a = s
+            .save(Entry {
+                title: "Обычный".into(),
+                status: "Новый".into(),
+                ..Entry::default()
+            })
+            .unwrap();
+        let b = s
+            .save(Entry {
+                title: "Все метки".into(),
+                status: "Новый".into(),
+                tags: (0..50).map(|i| format!("Метка {i}")).collect(),
+                ..Entry::default()
+            })
+            .unwrap();
+        let patch = BatchPatch {
+            status: Some("Архив".into()),
+            add_tags: vec!["Добавить".into()],
+            ..BatchPatch::default()
+        };
+        assert!(
+            s.preview_batch_edit(&[a.id.clone(), b.id.clone()], &patch)
+                .is_err()
+        );
+        assert!(s.batch_edit(&[a.id.clone(), b.id.clone()], &patch).is_err());
+        assert_eq!(s.detail(&a.id).unwrap(), a);
+        assert_eq!(s.detail(&b.id).unwrap(), b);
+        let too_many = (0..501).map(|i| format!("id-{i}")).collect::<Vec<_>>();
+        assert!(s.batch_edit(&too_many, &patch).unwrap_err().contains("500"));
+    }
+    #[test]
+    fn dashboard_recent_orders_timestamps_by_real_time_and_skips_malformed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = Store::init(tmp.path().to_path_buf()).unwrap();
+        let samples = [
+            ("offset", "2027-01-01T12:00:00+03:00"),
+            ("whole", "2027-01-01T10:00:00Z"),
+            ("fraction", "2027-01-01T10:00:00.500Z"),
+            ("bad", "2027-02-31T14:00:00Z"),
+        ];
+        for (id, stamp) in samples {
+            s.save(Entry {
+                id: id.into(),
+                title: id.into(),
+                status: "Новый".into(),
+                ..Entry::default()
+            })
+            .unwrap();
+            let c = s.connect().unwrap();
+            c.execute(
+                "UPDATE entries SET updated=? WHERE id=?",
+                params![stamp, id],
+            )
+            .unwrap();
+            c.execute(
+                "UPDATE entry_created SET created_at=? WHERE entry_id=?",
+                params![stamp, id],
+            )
+            .unwrap();
+        }
+        let d = s.dashboard("2027-01-01").unwrap();
+        let expected = vec!["fraction", "whole", "offset"];
+        assert_eq!(
+            d.recent_updated
+                .iter()
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(
+            d.recent_added
+                .iter()
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(d.total, 4);
+        assert_eq!(d.created_known, 3);
     }
     #[test]
     fn malformed_migration_keeps_original() {

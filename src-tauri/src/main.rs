@@ -33,6 +33,40 @@ fn catalog(s: State<'_, AppState>, filters: Filters) -> Rp<Catalog> {
     s.store()?.list(&filters)
 }
 #[tauri::command]
+async fn dashboard(s: State<'_, AppState>, today: String) -> Rp<DashboardStats> {
+    let store = s.store()?;
+    work(move || store.dashboard(&today)).await
+}
+#[tauri::command]
+fn ui_preferences(s: State<'_, AppState>) -> Rp<UiPreferences> {
+    s.store()?.ui_preferences()
+}
+#[tauri::command]
+fn set_ui_preferences(s: State<'_, AppState>, prefs: UiPreferences) -> Rp<UiPreferences> {
+    s.store()?.set_ui_preferences(prefs)
+}
+#[tauri::command]
+async fn preview_batch_edit(
+    s: State<'_, AppState>,
+    ids: Vec<String>,
+    patch: BatchPatch,
+) -> Rp<BatchResult> {
+    let store = s.store()?;
+    work(move || store.preview_batch_edit(&ids, &patch)).await
+}
+#[tauri::command]
+async fn batch_edit(
+    s: State<'_, AppState>,
+    ids: Vec<String>,
+    patch: BatchPatch,
+) -> Rp<BatchResult> {
+    if patch.expected_updated.is_none() {
+        return Err("Сначала проверьте изменения выбранных объектов.".into());
+    }
+    let store = s.store()?;
+    work(move || store.batch_edit(&ids, &patch)).await
+}
+#[tauri::command]
 fn detail(s: State<'_, AppState>, id: String) -> Rp<Entry> {
     s.store()?.detail(&id)
 }
@@ -632,6 +666,11 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             catalog,
+            dashboard,
+            ui_preferences,
+            set_ui_preferences,
+            preview_batch_edit,
+            batch_edit,
             detail,
             thumbnail,
             save,

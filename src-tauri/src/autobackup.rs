@@ -12,7 +12,7 @@ use uuid::Uuid;
 const DB_NAME: &str = "catalog-v4.sqlite3";
 const AUTO_PREFIX: &str = "realtypocket-auto-";
 const MANUAL_PREFIX: &str = "realtypocket-manual-";
-const MIGRATION_VERSION: u32 = 8;
+const MIGRATION_VERSION: u32 = 9;
 
 fn pre_prefix(version: u32) -> String {
     format!("realtypocket-pre-v{version}-")

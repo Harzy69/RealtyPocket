@@ -24,30 +24,30 @@ function render(){
  for(let i=first;i<last;i++){const a=rows[i],r=document.createElement("div");r.className=(cards?"listing":"row")+(selectedId===a.Id?" selected":"");r.dataset.id=a.Id;r.setAttribute("role","row");r.title=a.Title;
   r.append(checkbox(a,i));
   if(cards){const t=text("div","Нет фото","listing-thumb");const d=document.createElement("div");d.className="listing-detail";d.append(text("strong",a.Title),text("small",(a.Address||a.Complex)+(typeof a.DistanceKm==="number"?" · "+a.DistanceKm.toFixed(2)+" км":"")),text("div",formatPrice(a.Price)+" · "+(a.Area||"—")+" м² · "+(a.Rooms||"—")+" комн."),text("div",a.Status,"stat"));r.append(t,d);if(a.PhotoCount>0)thumbs.push([a.Id,t]);}
-  else {const t=document.createElement("div");t.append(text("strong",a.Title),text("small",(a.Address||a.Complex)+(typeof a.DistanceKm==="number"?" · "+a.DistanceKm.toFixed(2)+" км":"")));r.append(t,text("span",formatPrice(a.Price)),text("span",a.Area?a.Area+" м²":"—"),text("span",a.Rooms||"—"),text("span",a.Status,"stat"));}
+  else appendWorkspaceCells(r,a);
   r.onclick=e=>{if(e.ctrlKey||e.shiftKey){toggleCheck(a.Id,i,e.shiftKey);return}select(a.Id).catch(fail);};fragment.append(r);
  }
  el("rows").replaceChildren(fragment);el("empty").hidden=rows.length!==0;for(const [id,n] of thumbs)getThumb(id,n);updateActions();
 }
 async function reload(resetScroll=true){let token=++request;try{const data=await invoke("catalog",{filters:filters()});if(token!==request)return;
- rows=data.rows;el("total").textContent=data.total.toLocaleString("ru-RU");el("favorite").textContent=data.favorite;el("review").textContent=data.review;el("subtitle").textContent=collectionId?"Подборка: "+(collections.find(c=>c.id===collectionId)?.name||"")+" · "+rows.length+" в выдаче":data.total+" сохранённых объектов · ваш личный архив";
- for(const n of document.querySelectorAll(".navbtn")){n.querySelector("span").textContent=n.dataset.status?data.status_counts[n.dataset.status]||0:data.total;n.classList.toggle("active",!collectionId&&n.dataset.status===status);}
+ rows=sortWorkspaceRows(data.rows);el("total").textContent=data.total.toLocaleString("ru-RU");el("favorite").textContent=data.favorite;el("review").textContent=data.review;el("subtitle").textContent=collectionId?"Подборка: "+(collections.find(c=>c.id===collectionId)?.name||"")+" · "+rows.length+" в выдаче":data.total+" сохранённых объектов · ваш личный архив";
+ for(const n of document.querySelectorAll(".navbtn[data-status]")){n.querySelector("span").textContent=n.dataset.status?data.status_counts[n.dataset.status]||0:data.total;n.classList.toggle("active",!collectionId&&n.dataset.status===status);}
  el("count").textContent=rows.length+" из "+(collectionId?(collections.find(c=>c.id===collectionId)?.count??rows.length):data.total);const visible=new Set(rows.map(r=>r.Id));checked=new Set([...checked].filter(id=>visible.has(id)));lastCheck=-1;
- if(resetScroll)el("viewport").scrollTop=0;updateChecks();render();updateMapStatus();return data;
+ if(resetScroll)el("viewport").scrollTop=0;updateChecks();render();updateMapStatus();refreshWorkspaceHeader();return data;
  }catch(e){if(token===request)fail(e);throw e;}}
 function fillForm(e){for(const [k,id]of Object.entries(fields))el("f-"+id).value=e[k]??"";fillExtras(e);fillPropertyFields(e);}
 function readForm(){for(const [k,id]of Object.entries(fields))draft[k]=el("f-"+id).value;readExtras(draft);readPropertyFields(draft);return draft;}
 function activeGallery(){return (editing?draft:entry)?.Photos||[];}
 function renderGallery(){const gallery=activeGallery();galleryIndex=Math.min(Math.max(0,galleryIndex),Math.max(0,gallery.length-1));const p=gallery[galleryIndex];el("photo").hidden=!p;el("photo-placeholder").hidden=!!p;if(p){el("photo").src=src(p);}else el("photo").removeAttribute("src");el("gallery-label").textContent=p?(galleryIndex+1)+"/"+gallery.length+" · "+p.Kind:"—";el("photo-count").textContent=gallery.length+" фото";el("prev").disabled=el("next").disabled=gallery.length<2;el("remove-photo").disabled=!p;}
 function renderInspector(){el("inspector-label").textContent=editing?(draft?.Id?"Редактирование":"Новый объект"):"Карточка объекта";el("preview").hidden=editing;el("editor").hidden=!editing;el("preview-actions").hidden=editing;el("editor-actions").hidden=!editing;el("edit").disabled=el("delete").disabled=!entry;el("open-link").disabled=!entry?.Link;
- el("preview-title").textContent=entry?.Title||"Выберите объект";el("preview-address").textContent=[entry?.Complex,entry?.Address].filter(Boolean).join(" · ");el("preview-price").textContent=entry?formatPrice(entry.Price):"";el("preview-info").textContent=entry?[entry.Area?entry.Area+" м²":"",entry.Rooms?entry.Rooms+" комн.":""].filter(Boolean).join(" · "):"";el("preview-status").textContent=entry?.Status||"";el("preview-status").hidden=!entry;el("preview-notes").textContent=entry?.Notes||"Нет заметок";el("preview-desc").textContent=entry?.Description||"Нет описания";renderGallery();if(!editing){renderHistory();renderExtras();renderPropertyCheck();}}
+ el("preview-title").textContent=entry?.Title||"Выберите объект";el("preview-address").textContent=[entry?.Complex,entry?.Address].filter(Boolean).join(" · ");el("preview-price").textContent=entry?formatPrice(entry.Price):"";el("preview-info").textContent=entry?[entry.Area?entry.Area+" м²":"",entry.Rooms?entry.Rooms+" комн.":""].filter(Boolean).join(" · "):"";el("preview-status").textContent=entry?.Status||"";el("preview-status").hidden=!entry;el("preview-notes").textContent=entry?.Notes||"Нет заметок";el("preview-desc").textContent=entry?.Description||"Нет описания";renderGallery();if(!editing){renderHistory();renderExtras();renderPropertyCheck();}updateActions();}
 function confirmAction(message){const d=el("confirm");el("confirm-text").textContent=message;return new Promise(resolve=>{let done=false;const finish=v=>{if(done)return;done=true;d.close();resolve(v);};el("confirm-no").onclick=()=>finish(false);el("confirm-yes").onclick=()=>finish(true);d.oncancel=e=>{e.preventDefault();finish(false);};d.showModal();});}
-async function canDiscard(){return !editing||!dirty||await confirmAction("Отменить несохранённые изменения?");}
-async function select(id,force=false){if(busy&&!force)return;if(id===selectedId&&!editing&&!force)return;if(!force&&!await canDiscard())return;
+async function canDiscard(){if(busy||batchWorking)return false;return !editing||!dirty||await confirmAction("Отменить несохранённые изменения?");}
+async function select(id,force=false){if((busy||batchWorking)&&!force)return;if(id===selectedId&&!editing&&!force)return;if(!force&&!await canDiscard())return;
  const token=++selectionRequest;const e=await invoke("detail",{id});if(token!==selectionRequest)return;
  entry=e;selectedId=id;draft=null;editing=dirty=false;galleryIndex=0;renderInspector();render();el("inspector-content").scrollTop=0;}
-async function newEntry(force=false){if(busy&&!force)return;if(!force&&!await canDiscard())return;selectionRequest++;entry=null;selectedId="";draft=blank();editing=true;dirty=false;galleryIndex=0;fillForm(draft);renderInspector();render();el("inspector-content").scrollTop=0;el("f-title").focus();}
-function edit(){if(!entry||busy)return;draft=structuredClone(entry);editing=true;dirty=false;galleryIndex=0;fillForm(draft);renderInspector();el("inspector-content").scrollTop=0;}
+async function newEntry(force=false){if((busy||batchWorking)&&!force)return;if(!force&&!await canDiscard())return;selectionRequest++;entry=null;selectedId="";draft=blank();editing=true;dirty=false;galleryIndex=0;fillForm(draft);renderInspector();render();el("inspector-content").scrollTop=0;el("f-title").focus();}
+function edit(){if(!entry||busy||batchWorking)return;draft=structuredClone(entry);editing=true;dirty=false;galleryIndex=0;fillForm(draft);renderInspector();el("inspector-content").scrollTop=0;}
 async function cancel(){if(busy||!await canDiscard())return;draft=null;editing=dirty=false;galleryIndex=0;renderInspector();}
 async function guarded(fn){if(busy)return;busy=true;const buttons=["save","fetch","add-photo","add-plan","add","browser","delete","backup","restore","export"];buttons.forEach(id=>el(id).disabled=true);try{return await fn();}catch(e){fail(e);return null}finally{busy=false;buttons.forEach(id=>el(id).disabled=false);el("delete").disabled=!entry;updateActions();}}
 async function saveEntry(){if(!draft||!editing)return null;return guarded(async()=>{readForm();const changedIdentity=!draft.Id||["Link","Title","Address","Complex","Rooms","Area"].some(k=>draft[k]!==entry?.[k]);if(changedIdentity&&!await probableDuplicate(draft))return null;const isNew=!draft.Id,group=collectionId;const saved=await invoke("save",{entry:draft});let warning="";if(isNew&&group){try{await invoke("add_to_collection",{id:group,entryIds:[saved.Id]});}catch(e){warning="Объект сохранён, но не добавлен в подборку: "+String(e);}}entry=saved;selectedId=saved.Id;draft=null;editing=dirty=false;galleryIndex=0;thumbEpoch++;thumbnails.clear();checked=new Set();await refreshCollections();await refreshTags();await reload();renderInspector();await refreshReminders();tell(warning||"Объект сохранён.",!!warning);return saved;});}
@@ -57,11 +57,11 @@ async function importBrowser(){if(busy)return;if(!editing||draft?.Id)await newEn
 async function fetchUrl(){if(!editing||busy)return;return guarded(async()=>{tell("Загружаю страницу…");const e=await invoke("import_url",{url:el("f-link").value});applyImport(e);});}
 async function addPhotos(kind){if(!editing||busy)return;let left=12-draft.Photos.length;if(left<1){tell("Не более 12 изображений.",true);return;}return guarded(async()=>{const r=await invoke("pick_photos",{kind,remaining:left});if(r.photos.length){draft.Photos.push(...r.photos);galleryIndex=draft.Photos.length-1;dirty=true;renderGallery();tell("Добавлено: "+r.photos.length+". Не обработано: "+r.errors+".");}else if(r.errors)tell("Не удалось открыть выбранные изображения.",true);});}
 async function applyTheme(theme,persist=true){document.body.classList.toggle("dark",theme==="dark");el("theme").textContent=theme==="dark"?"☀ Светлая тема":"☾ Тёмная тема";if(persist)await invoke("set_theme",{theme});}
-function toggleView(){cards=!cards;el("view").textContent=cards?"Таблица":"Карточки";el("tabletitle").textContent=cards?"Карточки объектов":"Таблица объектов";el("heading").hidden=cards;el("viewport").scrollTop=0;render();}
+function toggleView(persist=true){cards=!cards;applyWorkspaceView();if(persist)saveWorkspacePrefs().catch(fail);}
 function reset(){for(const id of ["search","min-price","max-price","min-area","max-area","rooms-filter","complex-filter","address-filter","tag-filter","custom-name-filter","custom-value-filter"])el(id).value="";status="";resetPropertyFilters();reload().catch(()=>{});}
 el("viewport").addEventListener("scroll",render,{passive:true});window.addEventListener("resize",render);
 for(const id of ["search","min-price","max-price","min-area","max-area","complex-filter","address-filter","tag-filter","custom-name-filter","custom-value-filter"]){el(id).addEventListener("input",()=>{clearTimeout(searchTimer);searchTimer=setTimeout(()=>reload().catch(()=>{}),130);});}
-el("rooms-filter").onchange=()=>reload().catch(()=>{});el("availability-filter").onchange=()=>reload().catch(fail);for(const n of document.querySelectorAll(".navbtn"))n.onclick=()=>{collectionId="";status=n.dataset.status;renderCollections();reload().catch(()=>{});};
+el("rooms-filter").onchange=()=>reload().catch(()=>{});el("availability-filter").onchange=()=>reload().catch(fail);for(const n of document.querySelectorAll(".navbtn[data-status]"))n.onclick=async()=>{if(busy||batchWorking||!await canDiscard())return;if(editing)clearSelected();showCatalog();collectionId="";status=n.dataset.status;renderCollections();reload().catch(()=>{});};
 el("select-all").onchange=e=>{checked=e.target.checked?new Set(rows.map(r=>r.Id)):new Set();updateChecks();render();};
 el("filters-toggle").onclick=()=>{el("filter-panel").hidden=!el("filter-panel").hidden;render();};el("reset").onclick=reset;el("view").onclick=toggleView;
 el("add").onclick=()=>newEntry().catch(fail);el("edit").onclick=edit;el("cancel").onclick=()=>cancel().catch(fail);el("editor").onsubmit=e=>{e.preventDefault();saveEntry();};el("delete").onclick=()=>deleteEntry().catch(fail);
@@ -74,15 +74,15 @@ el("open-link").onclick=()=>{if(entry?.Link)invoke("open_link",{url:entry.Link})
 el("backup").onclick=()=>guarded(async()=>{const r=await invoke("backup");if(r)tell(r);});el("restore").onclick=async()=>{if(!await confirmAction("Добавить отсутствующие записи из резервной копии? Текущие записи не будут заменены."))return;guarded(async()=>{const r=await invoke("restore");if(r){await refreshCollections();await refreshSavedSearches();await refreshTags();await reload();tell(r);}});};
 el("export").onclick=()=>guarded(async()=>{const ids=checked.size?[...checked]:rows.map(r=>r.Id);const r=await invoke("excel_export",{ids});if(r)tell(r);});
 window.addEventListener("beforeunload",e=>{if(editing&&dirty){e.preventDefault();e.returnValue="";}});
-async function init(){try{const theme=await invoke("get_theme");await applyTheme(theme,false);await refreshCollections();await refreshSavedSearches();await refreshTags();await refreshReminders();await reload();if(rows.length)await select(rows[0].Id,true);else await newEntry(true);tell("Готово");if(await invoke("test_mode"))await uiTest();}catch(e){fail(e);try{await invoke("test_report",{report:JSON.stringify({ok:false,error:String(e)})});}catch{}}}
+async function init(){try{const theme=await invoke("get_theme");await applyTheme(theme,false);await refreshCollections();await refreshSavedSearches();await refreshTags();await refreshReminders();await loadWorkspacePrefs();await reload();if(rows.length)await select(rows[0].Id,true);else await newEntry(true);tell("Готово");if(await invoke("test_mode"))await uiTest();else await showDashboard(true);}catch(e){fail(e);try{await invoke("test_report",{report:JSON.stringify({ok:false,error:String(e)})});}catch{}}}
 
 let collections=[],collectionId="",collectionMode="",pendingIds=[],historyRequest=0;
 function actionIds(){return checked.size?[...checked]:(!editing&&rows.some(r=>r.Id===selectedId)?[selectedId]:[]);}
 function updateActions(){
  const ids=actionIds();
  el("collection-add").disabled=busy||!ids.length;
- el("collection-remove").hidden=!collectionId;el("collection-remove").disabled=busy||!ids.length;
- el("compare").disabled=checked.size<2||checked.size>6;updateClientActions();
+ el("collection-remove").hidden=!collectionId;el("collection-remove").disabled=busy||editing||batchWorking||!ids.length;
+ el("compare").disabled=checked.size<2||checked.size>6;updateClientActions();updateBatchButton();
  el("action-hint").textContent=checked.size>6?"Для сравнения выберите не более 6 объектов":checked.size?checked.size+" отмечено":"Выберите объекты флажками";
 }
 async function refreshCollections(){
@@ -100,12 +100,12 @@ function clearSelected(){
  selectionRequest++;entry=null;selectedId="";draft=null;editing=dirty=false;galleryIndex=0;el("history-box").open=false;renderInspector();render();
 }
 async function enterCollection(id){
- if(!await canDiscard())return;
+ if(busy||batchWorking||!await canDiscard())return;showCatalog();
  collectionId=id;status="";checked.clear();clearSelected();
- renderCollections();await reload();if(rows.length)await select(rows[0].Id,true);
+ renderCollections();const loaded=await reload();if(loaded&&collectionId===id&&!editing&&rows.length)await select(rows[0].Id,true);
 }
 function showCollectionDialog(mode){
- collectionMode=mode;pendingIds=mode==="add"||mode==="create-add"?actionIds():[];
+ if(busy||batchWorking||editing)return;collectionMode=mode;pendingIds=mode==="add"||mode==="create-add"?actionIds():[];
  if((mode==="add"||mode==="create-add")&&!pendingIds.length)return;
  if(mode==="add"&&!collections.length)collectionMode="create-add";
  const current=collections.find(c=>c.id===collectionId);
@@ -133,11 +133,11 @@ async function submitCollection(){
  finally{el("collection-submit").disabled=false;}
 }
 async function removeCollection(){
- if(!collectionId)return;
- const ids=actionIds();if(!ids.length)return;
+ if(!collectionId||busy||batchWorking||editing)return;
+ const ids=actionIds(),group=collectionId;if(!ids.length)return;
  if(!await confirmAction("Убрать выбранные объекты из подборки? В общем каталоге они останутся."))return;
- const count=await invoke("remove_from_collection",{id:collectionId,entryIds:ids});checked.clear();await refreshCollections();await reload(false);
- if(!rows.some(r=>r.Id===selectedId)){clearSelected();if(rows.length)await select(rows[0].Id,true);}tell("Убрано из подборки: "+count+".");
+ return guarded(async()=>{const count=await invoke("remove_from_collection",{id:group,entryIds:ids});checked.clear();await refreshCollections();await reload(false);
+ if(!rows.some(r=>r.Id===selectedId)){clearSelected();if(rows.length)await select(rows[0].Id,true);}tell("Убрано из подборки: "+count+".");});
 }
 async function deleteCollection(){
  const c=collections.find(x=>x.id===collectionId);if(!c)return;
@@ -233,12 +233,13 @@ async function refreshSavedSearches(){
 }
 function updateSavedSearchButtons(){const enabled=!!el("saved-search-select").value;el("saved-search-rename").disabled=!enabled;el("saved-search-delete").disabled=!enabled;}
 async function loadSavedSearch(id){
+ if(busy||batchWorking)return;showCatalog();
  const search=savedSearches.find(s=>s.id===id);if(!search)return;
  const f=search.filters||{};if(f.collection_id&&!collections.some(c=>c.id===f.collection_id)){el("saved-search-select").value="";updateSavedSearchButtons();tell("Подборка сохранённого поиска удалена. Создайте новый поиск.",true);return;}
  if(!await canDiscard()){el("saved-search-select").value="";updateSavedSearchButtons();return;}
  collectionId=f.collection_id||"";status=f.status||"";checked.clear();clearSelected();
  for(const [k,v] of Object.entries(filterFields))el(v).value=f[k]||"";loadPropertyFilters(f);
- el("filter-panel").hidden=false;renderCollections();await reload();if(rows.length)await select(rows[0].Id,true);
+ el("filter-panel").hidden=false;renderCollections();const loaded=await reload();if(loaded&&!editing&&el("saved-search-select").value===id&&rows.length)await select(rows[0].Id,true);
  tell("Загружен поиск «"+search.name+"».");
 }
 function openSavedSearchDialog(mode){
@@ -354,8 +355,16 @@ async function uiTest(){
  showCollectionDialog("new");el("collection-name").value="QA Клиент v8";await submitCollection();const g8=collections.find(c=>c.name==="QA Клиент v8");check(g8&&g8.count===0,"v8 client collection");await enterCollection(g8.id);await showProfile();el("profile-client").value="Внутреннее имя QA";el("profile-budget-max").value="15 млн";el("profile-requirements").value="СЕВЕРНЫЙ";el("profile-note").value="Секретное пожелание QA";const pr=await saveProfile();check(pr?.client_label==="Внутреннее имя QA"&&pr.budget_max==="15 млн","client profile save");
  await showProfile();check(el("profile-note").value==="Секретное пожелание QA","profile reload");el("profile-dialog").close();const matched=await showMatches();check(matched?.some(x=>x.Id===id)&&collections.find(c=>c.id===g8.id)?.count===0,"matching without auto add");matchSelected.add(id);renderMatches();check(await addMatches()===1&&collections.find(c=>c.id===g8.id)?.count===1,"explicit match add");await select(id,true);
  showPdf();check(el("pdf-dialog").open&&!el("pdf-notes").checked&&el("pdf-subtitle").value==="","private fields omitted by default");el("pdf-title").value="Подборка недвижимости QA";el("pdf-subtitle").value="Тестовая презентация";el("pdf-design").value="premium";const pdf=await createPdf(true);check(pdf?.properties===1&&pdf.pages>=1&&pdf.photos>=1,"actual PDF generation");showCollectionDialog("rename");const gdel=deleteCollection();setTimeout(()=>el("confirm-yes").click(),30);await gdel;check(!collections.some(c=>c.id===g8.id)&&rows.some(r=>r.Id===id),"v8 delete keeps catalog");
- await invoke("test_report",{report:JSON.stringify({ok:true,checks:["migration","photo","Russian search","price filter","add","save","gallery","theme","card view","edit","backup","xlsx","restore merge","delete","duplicate","collection create","collection add","collection filter","comparison","collection rename","price change","price formatting not counted","collection remove","collection delete preserves objects","full SQLite backup","tags and custom fields save","metadata reload","tag filter","custom filter","saved search create","saved search apply","saved search rename","saved search delete","tracking duplicate","bulk preview","bulk add-only","bulk row","bulk cleanup","coordinates and reminder persistence","manual availability check","availability history","due reminders","v7 export and backup","local map","radius inclusion","radius exclusion","saved radius","restore radius","mortgage zero rate","installment math","invalid finance input","reminder cleared","client collection","client profile save","profile reload","matching no auto add","explicit match add","PDF privacy defaults","actual PDF generation","client deletion retains catalog"],count:rows.length})});tell("UI test PASS");
+ // Stage 4: persistent view, stable sorting, dashboard and atomic batch patch.
+ await showDashboard(true);check(dashboardVisible&&el("dashboard-panel").children.length>0&&el("page-title").textContent==="Обзор каталога","dashboard home");const stats=await invoke("dashboard",{today:localToday()});check(stats.total===initial&&stats.price_known>=1&&stats.recent_updated.length>=1,"dashboard real totals");showCatalog();await reload();
+ showColumns();const priceM2=el("columns-list").querySelector('input[value="price_m2"]');priceM2.checked=true;el("sort-field").value="price";el("sort-direction").value="asc";check(await submitColumns(),"view save");const p9=await invoke("ui_preferences");check(p9.columns.includes("price_m2")&&p9.sort==="price"&&p9.direction==="asc","view persisted");check(el("heading").innerText.includes("Цена за м²"),"configured columns");const sorted=rows.filter(r=>typeof r.PriceNum==="number");check(sorted.every((r,i)=>i===0||sorted[i-1].PriceNum<=r.PriceNum),"ascending price sort");
+ showColumns();el("columns-reset").click();check(await submitColumns(),"reset view");
+ await select(id,true);const beforeBatch=structuredClone(entry);checked=new Set([id]);updateChecks();showBatchEdit();el("batch-add-tags").value="QA пакет";el("batch-reminder-action").value="set";el("batch-reminder-date").value=localToday();const preBatch=await invoke("preview_batch_edit",{ids:[id],patch:makeBatchPatch()});check(preBatch.changed===1&&!(await invoke("detail",{id})).Tags.includes("QA пакет"),"batch preview nonmutating");const batch=await submitBatchEdit(true);check(batch?.changed===1&&entry.Tags.includes("QA пакет")&&entry.ReminderAt===localToday(),"atomic batch applied");check(entry.Price===beforeBatch.Price&&entry.Notes===beforeBatch.Notes&&entry.Link===beforeBatch.Link&&entry.Photos.length===beforeBatch.Photos.length,"batch preserves fields");
+ checked=new Set([id]);updateChecks();showBatchEdit();el("batch-remove-tags").value="QA пакет";el("batch-reminder-action").value="clear";check((await submitBatchEdit(true))?.changed===1&&!entry.Tags.includes("QA пакет")&&!entry.ReminderAt,"batch cleanup");
+ el("shortcut-help").click();check(el("shortcut-dialog").open&&el("shortcuts-list").children.length===6,"shortcut help");el("shortcut-dialog").close();el("viewport").focus();el("viewport").dispatchEvent(new KeyboardEvent("keydown",{key:"a",code:"KeyA",ctrlKey:true,bubbles:true,cancelable:true}));check(checked.size===rows.length,"shortcut catalog select all");checked.clear();updateChecks();
+ await invoke("test_report",{report:JSON.stringify({ok:true,checks:["migration","photo","Russian search","price filter","add","save","gallery","theme","card view","edit","backup","xlsx","restore merge","delete","duplicate","collection create","collection add","collection filter","comparison","collection rename","price change","price formatting not counted","collection remove","collection delete preserves objects","full SQLite backup","tags and custom fields save","metadata reload","tag filter","custom filter","saved search create","saved search apply","saved search rename","saved search delete","tracking duplicate","bulk preview","bulk add-only","bulk row","bulk cleanup","coordinates and reminder persistence","manual availability check","availability history","due reminders","v7 export and backup","local map","radius inclusion","radius exclusion","saved radius","restore radius","mortgage zero rate","installment math","invalid finance input","reminder cleared","client collection","client profile save","profile reload","matching no auto add","explicit match add","PDF privacy defaults","actual PDF generation","client deletion retains catalog","dashboard home","dashboard actual totals","view save","view persisted","configured columns","ascending sort","reset view","batch preview nonmutating","atomic batch","batch preservation","batch cleanup","shortcut help","shortcut select all"],count:rows.length})});tell("UI test PASS");
 }
 setupPropertyTools();
 setupClientTools();
+setupWorkspaceTools();
 init();

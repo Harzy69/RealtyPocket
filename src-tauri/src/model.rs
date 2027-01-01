@@ -1,5 +1,8 @@
 use serde::{Deserialize, Deserializer, Serialize};
-use std::{collections::HashSet, fmt::Display};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fmt::Display,
+};
 use url::Url;
 pub type Rp<T> = Result<T, String>;
 pub fn err(e: impl Display) -> String {
@@ -381,6 +384,153 @@ pub struct Reminder {
     pub reminder_at: String,
     pub availability: String,
     pub checked_at: String,
+}
+#[derive(Clone, Debug, Serialize)]
+pub struct DashboardRecent {
+    pub id: String,
+    pub title: String,
+    pub status: String,
+    pub availability: String,
+    pub updated: String,
+    pub created_at: String,
+}
+#[derive(Clone, Debug, Serialize)]
+pub struct DashboardStats {
+    pub total: usize,
+    pub status_counts: BTreeMap<String, usize>,
+    pub availability_counts: BTreeMap<String, usize>,
+    pub photo_count: usize,
+    pub with_photos: usize,
+    pub price_known: usize,
+    pub area_known: usize,
+    pub price_m2_known: usize,
+    pub median_price: Option<f64>,
+    pub median_price_m2: Option<f64>,
+    pub median_area: Option<f64>,
+    pub due_reminders: usize,
+    pub recent_updated: Vec<DashboardRecent>,
+    pub recent_added: Vec<DashboardRecent>,
+    pub created_known: usize,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct UiPreferences {
+    pub columns: Vec<String>,
+    pub sort: String,
+    pub direction: String,
+    pub cards: bool,
+}
+impl Default for UiPreferences {
+    fn default() -> Self {
+        Self {
+            columns: ["title", "price", "area", "rooms", "status"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            sort: "updated".into(),
+            direction: "desc".into(),
+            cards: false,
+        }
+    }
+}
+const UI_COLUMNS: &[&str] = &[
+    "title",
+    "price",
+    "area",
+    "rooms",
+    "status",
+    "availability",
+    "tags",
+    "updated",
+    "checked_at",
+    "reminder_at",
+    "address",
+    "complex",
+    "price_m2",
+];
+impl UiPreferences {
+    pub fn normalize(&mut self) -> Rp<()> {
+        if self.columns.len() > UI_COLUMNS.len() || !self.columns.iter().any(|c| c == "title") {
+            return Err("В настройках таблицы должна быть колонка «Объект».".into());
+        }
+        let mut seen = HashSet::new();
+        if self
+            .columns
+            .iter()
+            .any(|c| !UI_COLUMNS.contains(&c.as_str()) || !seen.insert(c.clone()))
+        {
+            return Err("Неизвестная или повторяющаяся колонка таблицы.".into());
+        }
+        if !UI_COLUMNS.contains(&self.sort.as_str()) {
+            return Err("Неизвестный параметр сортировки.".into());
+        }
+        if !matches!(self.direction.as_str(), "asc" | "desc") {
+            return Err("Неверное направление сортировки.".into());
+        }
+        self.columns.retain(|c| c != "title");
+        self.columns.insert(0, "title".into());
+        Ok(())
+    }
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BatchPatch {
+    pub status: Option<String>,
+    pub add_tags: Vec<String>,
+    pub remove_tags: Vec<String>,
+    pub reminder_at: Option<String>,
+    pub expected_updated: Option<BTreeMap<String, String>>,
+}
+impl BatchPatch {
+    pub fn normalize(&mut self) -> Rp<()> {
+        if self.status.as_ref().is_some_and(|s| {
+            !matches!(s.as_str(), "Новый" | "Рассматриваю" | "Избранное" | "Архив")
+        }) {
+            return Err("Выберите допустимый статус объекта.".into());
+        }
+        for tags in [&mut self.add_tags, &mut self.remove_tags] {
+            let mut e = Entry {
+                tags: std::mem::take(tags),
+                ..Entry::default()
+            };
+            e.normalize_extras()?;
+            *tags = e.tags;
+        }
+        let added: HashSet<_> = self.add_tags.iter().map(|t| t.to_lowercase()).collect();
+        if self
+            .remove_tags
+            .iter()
+            .any(|t| added.contains(&t.to_lowercase()))
+        {
+            return Err("Нельзя одновременно добавлять и удалять одну и ту же метку.".into());
+        }
+        if let Some(date) = &mut self.reminder_at {
+            *date = date.trim().to_owned();
+            if !date.is_empty() && !valid_date(date) {
+                return Err("Укажите дату напоминания в формате ГГГГ-ММ-ДД.".into());
+            }
+        }
+        if self.status.is_none()
+            && self.add_tags.is_empty()
+            && self.remove_tags.is_empty()
+            && self.reminder_at.is_none()
+        {
+            return Err("Выберите хотя бы одно изменение.".into());
+        }
+        if let Some(expected) = &self.expected_updated {
+            if expected.len() > 500 || expected.values().any(|v| v.len() > 100) {
+                return Err("Некорректная предварительная проверка выбранных объектов.".into());
+            }
+        }
+        Ok(())
+    }
+}
+#[derive(Clone, Debug, Serialize)]
+pub struct BatchResult {
+    pub selected: usize,
+    pub changed: usize,
+    pub unchanged: usize,
+    pub expected_updated: BTreeMap<String, String>,
 }
 pub fn default_availability() -> String {
     "unknown".into()
@@ -791,6 +941,69 @@ mod tests {
         let mut default: CollectionProfile = serde_json::from_str("{}").unwrap();
         default.normalize().unwrap();
         assert_eq!(default, CollectionProfile::default());
+    }
+    #[test]
+    fn preferences_allowlist_and_batch_patch_validation() {
+        let mut good = UiPreferences {
+            columns: vec!["price".into(), "title".into(), "availability".into()],
+            sort: "price_m2".into(),
+            direction: "asc".into(),
+            cards: true,
+        };
+        good.normalize().unwrap();
+        assert_eq!(good.columns, vec!["title", "price", "availability"]);
+        for mut bad in [
+            UiPreferences {
+                columns: vec!["title".into(), "private".into()],
+                ..UiPreferences::default()
+            },
+            UiPreferences {
+                columns: vec!["price".into()],
+                ..UiPreferences::default()
+            },
+            UiPreferences {
+                columns: vec!["title".into(), "title".into()],
+                ..UiPreferences::default()
+            },
+            UiPreferences {
+                sort: "DROP".into(),
+                ..UiPreferences::default()
+            },
+            UiPreferences {
+                direction: "descending".into(),
+                ..UiPreferences::default()
+            },
+        ] {
+            assert!(bad.normalize().is_err());
+        }
+        let mut patch = BatchPatch {
+            status: Some("Избранное".into()),
+            add_tags: vec![" Метка ".into(), "МЕТКА".into()],
+            remove_tags: vec!["Старая".into()],
+            reminder_at: Some("2028-02-29".into()),
+            ..BatchPatch::default()
+        };
+        patch.normalize().unwrap();
+        assert_eq!(patch.add_tags, vec!["Метка"]);
+        patch.remove_tags.push("метка".into());
+        assert!(patch.normalize().is_err());
+        assert!(
+            BatchPatch {
+                status: Some("available".into()),
+                ..BatchPatch::default()
+            }
+            .normalize()
+            .is_err()
+        );
+        assert!(
+            BatchPatch {
+                reminder_at: Some("2027-02-29".into()),
+                ..BatchPatch::default()
+            }
+            .normalize()
+            .is_err()
+        );
+        assert!(BatchPatch::default().normalize().is_err());
     }
     #[test]
     fn numbers_urls() {
