@@ -1,0 +1,242 @@
+use serde::{Deserialize, Deserializer, Serialize};
+use std::fmt::Display;
+use url::Url;
+pub type Rp<T> = Result<T, String>;
+pub fn err(e: impl Display) -> String {
+    e.to_string()
+}
+pub fn now() -> String {
+    time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default()
+}
+fn nullable<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(d)?.unwrap_or_default())
+}
+fn photos<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Photo>, D::Error> {
+    Ok(Option::<Vec<Option<Photo>>>::deserialize(d)?
+        .unwrap_or_default()
+        .into_iter()
+        .flatten()
+        .collect())
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default, rename_all = "PascalCase")]
+pub struct Photo {
+    #[serde(deserialize_with = "nullable")]
+    pub kind: String,
+    #[serde(deserialize_with = "nullable")]
+    pub data: String,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default, rename_all = "PascalCase")]
+pub struct Entry {
+    #[serde(deserialize_with = "nullable")]
+    pub id: String,
+    #[serde(deserialize_with = "nullable")]
+    pub title: String,
+    #[serde(deserialize_with = "nullable")]
+    pub link: String,
+    #[serde(deserialize_with = "nullable")]
+    pub complex: String,
+    #[serde(deserialize_with = "nullable")]
+    pub address: String,
+    #[serde(deserialize_with = "nullable")]
+    pub price: String,
+    #[serde(deserialize_with = "nullable")]
+    pub area: String,
+    #[serde(deserialize_with = "nullable")]
+    pub rooms: String,
+    #[serde(deserialize_with = "nullable")]
+    pub status: String,
+    #[serde(deserialize_with = "nullable")]
+    pub notes: String,
+    #[serde(deserialize_with = "nullable")]
+    pub description: String,
+    #[serde(deserialize_with = "nullable")]
+    pub photo: String,
+    #[serde(deserialize_with = "nullable")]
+    pub updated: String,
+    #[serde(deserialize_with = "photos")]
+    pub photos: Vec<Photo>,
+}
+impl Entry {
+    pub fn normalize_gallery(&mut self) {
+        self.photos.retain(|p| !p.data.is_empty());
+        if self.photos.is_empty() && !self.photo.is_empty() {
+            self.photos.push(Photo {
+                kind: "Фото".into(),
+                data: self.photo.clone(),
+            })
+        }
+        for p in &mut self.photos {
+            if p.kind.is_empty() {
+                p.kind = "Фото".into()
+            }
+        }
+        self.photo.clear();
+    }
+    pub fn search_key(&self) -> String {
+        [
+            &self.title,
+            &self.complex,
+            &self.address,
+            &self.price,
+            &self.area,
+            &self.rooms,
+            &self.link,
+            &self.notes,
+            &self.description,
+        ]
+        .into_iter()
+        .map(|s| s.as_str())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+    }
+}
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Filters {
+    pub query: String,
+    pub status: String,
+    pub min_price: String,
+    pub max_price: String,
+    pub min_area: String,
+    pub max_area: String,
+    pub rooms: String,
+    pub complex: String,
+    pub address: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Summary {
+    pub id: String,
+    pub title: String,
+    pub complex: String,
+    pub address: String,
+    pub price: String,
+    pub area: String,
+    pub rooms: String,
+    pub status: String,
+    pub updated: String,
+    pub link: String,
+    pub photo_count: u32,
+}
+#[derive(Debug, Serialize)]
+pub struct Catalog {
+    pub rows: Vec<Summary>,
+    pub total: usize,
+    pub favorite: usize,
+    pub review: usize,
+    pub status_counts: std::collections::BTreeMap<String, usize>,
+}
+pub fn checked_url(s: &str) -> Rp<Url> {
+    let u =
+        Url::parse(s.trim()).map_err(|_| "Нужна корректная ссылка HTTP или HTTPS.".to_string())?;
+    if !matches!(u.scheme(), "http" | "https")
+        || u.host().is_none()
+        || !u.username().is_empty()
+        || u.password().is_some()
+    {
+        return Err("Нужна ссылка HTTP/HTTPS без логина и пароля.".into());
+    }
+    Ok(u)
+}
+pub fn key(s: &str) -> String {
+    checked_url(s)
+        .ok()
+        .map(|mut u| {
+            u.set_fragment(None);
+            u.to_string().trim_end_matches('/').to_owned()
+        })
+        .unwrap_or_default()
+}
+pub fn number(raw: &str, price: bool) -> Option<f64> {
+    let raw = raw.trim().to_lowercase();
+    if raw.is_empty() || price && ["usd", "eur", "$", "€"].iter().any(|x| raw.contains(x)) {
+        return None;
+    }
+    let mut buf = String::new();
+    let mut started = false;
+    let mut decimal = false;
+    for c in raw.chars() {
+        if c.is_ascii_digit() {
+            buf.push(c);
+            started = true
+        } else if started && c.is_whitespace() {
+            continue;
+        } else if started && (c == '.' || c == ',') && !decimal {
+            buf.push('.');
+            decimal = true
+        } else if started {
+            break;
+        }
+    }
+    let mut v = buf.trim_end_matches('.').parse::<f64>().ok()?;
+    if price && raw.contains("млн") {
+        v *= 1_000_000.0
+    } else if price && raw.contains("тыс") {
+        v *= 1000.0
+    }
+    if !v.is_finite() || v < 0.0 {
+        return None;
+    }
+    Some(v)
+}
+pub fn validate(e: &mut Entry) -> Rp<()> {
+    e.title = e.title.trim().to_owned();
+    e.link = e.link.trim().to_owned();
+    if e.title.is_empty() {
+        return Err("Укажите название объекта.".into());
+    }
+    if !e.link.is_empty() {
+        checked_url(&e.link)?;
+    }
+    for value in [
+        &e.title,
+        &e.link,
+        &e.complex,
+        &e.address,
+        &e.price,
+        &e.area,
+        &e.rooms,
+        &e.status,
+        &e.notes,
+        &e.description,
+    ] {
+        if value.len() > 200_000 {
+            return Err("Слишком длинное поле.".into());
+        }
+    }
+    if !["Новый", "Рассматриваю", "Избранное", "Архив"].contains(&e.status.as_str())
+    {
+        return Err("Выберите статус объекта.".into());
+    }
+    e.normalize_gallery();
+    if e.photos.len() > 12 {
+        return Err("Не более 12 фотографий и планировок.".into());
+    }
+    for p in &e.photos {
+        if p.data.len() > 17_000_000 {
+            return Err("Слишком большое изображение.".into());
+        }
+        if !["Фото", "Планировка"].contains(&p.kind.as_str()) {
+            return Err("Неверный тип изображения.".into());
+        }
+    }
+    Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn numbers_urls() {
+        assert_eq!(number("9 800 000 ₽", true), Some(9_800_000.0));
+        assert_eq!(number("12,5 млн", true), Some(12_500_000.0));
+        assert_eq!(number("37,8 м²", false), Some(37.8));
+        assert_eq!(number("100 USD", true), None);
+        assert_eq!(key("https://example.com/a/#x"), "https://example.com/a");
+        assert!(key("file:///C:/test").is_empty())
+    }
+}
