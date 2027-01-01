@@ -15,32 +15,12 @@ concurrency:
 
 jobs:
   check:
-    name: ${{ matrix.label }}
-    runs-on: ${{ matrix.runner }}
-    continue-on-error: ${{ matrix.experimental }}
+    name: Windows x64
+    runs-on: windows-2025
     timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - label: Windows x64 (primary)
-            runner: windows-2025
-            toolchain: 1.101.0-x86_64-pc-windows-msvc
-            jobs: 3
-            experimental: false
-          - label: Linux x64 (portability)
-            runner: ubuntu-24.04
-            toolchain: 1.101.0-x86_64-unknown-linux-gnu
-            jobs: 2
-            experimental: true
-          - label: macOS arm64 (portability)
-            runner: macos-15
-            toolchain: 1.101.0-aarch64-apple-darwin
-            jobs: 2
-            experimental: true
     env:
-      RUST_TOOLCHAIN: ${{ matrix.toolchain }}
-      BUILD_JOBS: ${{ matrix.jobs }}
+      RUST_TOOLCHAIN: 1.101.0-x86_64-pc-windows-msvc
+      BUILD_JOBS: 3
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: 0
     defaults:
@@ -51,15 +31,6 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
-      - name: Install Linux desktop dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libwebkit2gtk-4.1-dev build-essential pkg-config \
-            curl wget file libxdo-dev libssl-dev \
-            libayatana-appindicator3-dev librsvg2-dev
 
       - name: Set up Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0

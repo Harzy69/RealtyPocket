@@ -86,7 +86,7 @@
 
 ## Сборка из исходников
 
-Дополнительно: [зафиксированные версии инструментов, CI и переносимость](https://github.com/Harzy69/RealtyPocket/blob/main/docs/BUILDING.md) в исходном репозитории. Пакеты Windows тестируются отдельно; Linux/macOS пока экспериментальны.
+Дополнительно: [зафиксированные версии инструментов и CI для Windows](https://github.com/Harzy69/RealtyPocket/blob/main/docs/BUILDING.md) в исходном репозитории. Поддерживается и проверяется только Windows 10/11 x64.
 
 Нужны Rust (версия 1.101.0 использована в проверенной сборке), Tauri [Windows prerequisites](https://v2.tauri.app/start/prerequisites/) (Microsoft C++ Build Tools, WebView2). JavaScript разработан без Node-пакетов и отдельной сборки фронтенда.
 
@@ -95,7 +95,7 @@ cargo test --locked --release --manifest-path src-tauri/Cargo.toml
 .\build.ps1
 ```
 
-build.ps1 копирует приложение в dist. Проверенная Windows-сборка релиза выполнена также изолированным Rust GNU-LLVM target x86_64-pc-windows-gnullvm с LLVM-MinGW 20261117; этот target требует установленного LLVM-MinGW в PATH и соответствующего линкера. Для такого окружения можно использовать .\build.ps1 -Target x86_64-pc-windows-gnullvm. WebView2Loader.dll из сборки копируется рядом с EXE, если необходим. На других ОС сборка и поведение пока не проверялись.
+build.ps1 копирует приложение в dist. Проверенная Windows-сборка релиза выполнена также изолированным Rust GNU-LLVM target x86_64-pc-windows-gnullvm с LLVM-MinGW 20261117; этот target требует установленного LLVM-MinGW в PATH и соответствующего линкера. Для такого окружения можно использовать .\build.ps1 -Target x86_64-pc-windows-gnullvm. WebView2Loader.dll из сборки копируется рядом с EXE, если необходим. Другие операционные системы не поддерживаются.
 
 ## Проверки
 
